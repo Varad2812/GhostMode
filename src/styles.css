@@ -1176,10 +1176,9 @@ select {
 .inbox-table-heading,
 .inbox-row {
   display: grid;
-  grid-template-columns: minmax(220px, 2.4fr) minmax(90px, 0.8fr) minmax(
-      95px,
-      0.8fr
-    ) minmax(95px, 0.8fr) 80px;
+  grid-template-columns:
+    minmax(220px, 2.4fr) minmax(90px, 0.8fr) minmax(95px, 0.8fr)
+    minmax(95px, 0.8fr) 80px;
   gap: 13px;
   align-items: center;
   padding: 14px 23px;
@@ -4771,4 +4770,20 @@ input[type="range"] {
   line-height: 1.8;
   color: #6b7e5b;
   margin-bottom: 13px;
+}
+@media (max-width: 760px) {
+  .sidebar {
+    visibility: hidden;
+  }
+  .sidebar.open {
+    visibility: visible;
+  }
+  .hero-art {
+    opacity: 0.26;
+    right: -29px;
+    width: 160px;
+  }
+  .hero-art .art-coordinate {
+    display: none;
+  }
 }

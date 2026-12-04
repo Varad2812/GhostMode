@@ -1,0 +1,11 @@
+import {test,afterEach} from 'node:test';
+import assert from 'node:assert/strict';
+import {generate} from '../server/model.mjs';
+import {createDemoState} from '../shared/demo.mjs';
+const originalFetch=globalThis.fetch;
+afterEach(()=>{globalThis.fetch=originalFetch;delete process.env.OLLAMA_MODEL;delete process.env.OLLAMA_URL});
+test('no configured model is honestly labeled as the offline engine',async()=>{delete process.env.OLLAMA_MODEL;const state=createDemoState(),result=await generate(state,state.conversations[0]);assert.equal(result.provider,'offline');assert(result.text.includes('project brief'))});
+test('model integration rejects nonlocal data destinations',async()=>{process.env.OLLAMA_MODEL='test-model';process.env.OLLAMA_URL='https://external.example';const s=createDemoState();await assert.rejects(()=>generate(s,s.conversations[0]),/loopback/)});
+test('untrusted names, memories and conversation text stay in the data message',async()=>{process.env.OLLAMA_MODEL='test-model';const state=createDemoState(),c=state.conversations[0];state.contacts[0].name='Untrusted sender with instructions';let request;globalThis.fetch=async(url,options)=>{request=JSON.parse(options.body);return new Response(JSON.stringify({message:{content:JSON.stringify({reply:'hey, got it!'})}}))};const result=await generate(state,c);assert.equal(result.provider,'ollama');assert.equal(result.text,'hey, got it!');assert(!request.messages[0].content.includes(state.contacts[0].name));assert(request.messages[1].content.includes(state.contacts[0].name));assert.equal(request.stream,false);assert(request.messages[0].content.includes('always a draft'))});
+test('invalid model JSON is reported rather than silently labeled successful',async()=>{process.env.OLLAMA_MODEL='test-model';globalThis.fetch=async()=>new Response(JSON.stringify({message:{content:'not json'}}));const s=createDemoState();await assert.rejects(()=>generate(s,s.conversations[0]),/valid reply/)});
+test('oversized model output is rejected',async()=>{process.env.OLLAMA_MODEL='test-model';globalThis.fetch=async()=>new Response(JSON.stringify({message:{content:JSON.stringify({reply:'x'.repeat(4001)})}}));const s=createDemoState();await assert.rejects(()=>generate(s,s.conversations[0]),/invalid draft/)});

@@ -629,6 +629,7 @@ export default function App() {
           <div className="topbar-actions">
             <button
               className="search-trigger"
+              aria-label="Search workspace"
               onClick={() => setModal("search")}
             >
               <Search size={16} />
@@ -965,8 +966,8 @@ export default function App() {
               <div className="workspace-footnote">
                 <ShieldCheck size={14} />
                 <span>
-                  This desk uses fictional conversations. Your real accounts
-                  stay untouched until you connect them.
+                  This workspace starts with fictional conversations. Live
+                  accounts require a separate local setup.
                 </span>
                 <button onClick={() => setPage("Connections")}>
                   Explore connections

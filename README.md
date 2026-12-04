@@ -53,7 +53,7 @@ Open **http://127.0.0.1:8787**. Both servers bind to loopback. `Ctrl+C` stops th
 3. Open **Your twin** and compare Friend with Professor. Move formality or emoji controls, then regenerate a matching relationship’s draft.
 4. Open **Memory**. Add a contact-specific preference and reopen that contact’s conversation to see retrieval.
 5. Open **Autopilot**, enable ghost mode, and run a simulation. Only qualifying fictional conversations are handled. Review the changes in **Activity log**.
-6. Import the included `public/sample-history.json` using **Universal → Your exact sender name: Varad → Friend**. This has six outgoing samples and updates measurable style preferences.
+6. Import the included `public/sample-history.json` using **Universal → Use example history → Friend**. This has six outgoing samples and updates measurable style preferences.
 
 The hosted preview is the frontend demonstration. Live account connectors and SQLite run in the local companion server, not in the static preview.
 
