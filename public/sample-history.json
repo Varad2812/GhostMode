@@ -1,0 +1,14 @@
+{
+  "name": "Alex",
+  "platform": "Telegram",
+  "messages": [
+    {"direction":"outbound","text":"hey Alex, got it! 🙌","at":"2026-12-01T10:00:00Z"},
+    {"direction":"inbound","text":"Sent the references to the shared drive.","at":"2026-12-01T10:01:00Z"},
+    {"direction":"outbound","text":"hey, thanks for the update!","at":"2026-12-01T10:02:00Z"},
+    {"direction":"outbound","text":"hey, sounds good 🙌","at":"2026-12-02T10:00:00Z"},
+    {"direction":"outbound","text":"hey, got it. keeping it simple.","at":"2026-12-02T11:00:00Z"},
+    {"direction":"outbound","text":"hey, thanks for sharing!","at":"2026-12-03T10:00:00Z"},
+    {"direction":"outbound","text":"hey Alex, that works for the layout 🙌","at":"2026-12-03T11:00:00Z"},
+    {"direction":"inbound","text":"Workshop moved to Room 204. Just letting you know!","at":"2026-12-04T10:00:00Z"}
+  ]
+}
