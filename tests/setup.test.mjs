@@ -1,0 +1,17 @@
+import {test,after} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile,stat,readdir,rm,symlink,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {checkTelegramToken,parseGoogleCredentials,savePrivateEnvironment} from '../server/setup.mjs';
+const dir=await mkdtemp(join(tmpdir(),'ghost-setup-'));
+after(()=>rm(dir,{recursive:true,force:true}));
+const token='123456789:abcdefghijklmnopqrstuvwxyz123456';
+test('Telegram verification is read-only and returns no token',async()=>{const methods=[];const result=await checkTelegramToken(token,async url=>{methods.push(url.split('/').at(-1));return new Response(JSON.stringify({ok:true,result:url.endsWith('/getMe')?{id:123456789,is_bot:true,username:'example_bot',first_name:'Example'}:{url:''}}))});assert.deepEqual(methods,['getMe','getWebhookInfo']);assert.equal(result.username,'example_bot');assert(!JSON.stringify(result).includes(token))});
+test('invalid Telegram input is rejected before any network call',async()=>{let called=false;await assert.rejects(()=>checkTelegramToken('wrong',async()=>{called=true}),/complete bot token/);assert.equal(called,false)});
+test('a bot serving another webhook is not silently disconnected',async()=>{await assert.rejects(()=>checkTelegramToken(token,async url=>new Response(JSON.stringify({ok:true,result:url.endsWith('/getMe')?{id:123456789,is_bot:true,username:'example_bot'}:{url:'https://existing.example/webhook'}}))),/already uses a webhook/)});
+test('Telegram transport errors never expose credential-bearing URLs',async()=>{await assert.rejects(()=>checkTelegramToken(token,async()=>{throw Error('failed https://api.telegram.org/bot'+token)}),error=>!error.message.includes(token)&&error.message.includes('could not verify'))});
+const google={web:{client_id:'example.apps.googleusercontent.com',client_secret:'test-secret-value',project_id:'ghost-test',redirect_uris:['http://127.0.0.1:8787/auth/google/callback']}};
+test('Google web credentials require the exact local callback',()=>{assert.equal(parseGoogleCredentials(JSON.stringify(google)).projectId,'ghost-test');assert.throws(()=>parseGoogleCredentials({installed:google.web}),/Web application/);assert.throws(()=>parseGoogleCredentials({web:{...google.web,redirect_uris:['http://localhost:9999']}}),/Authorized redirect URIs/)});
+test('private configuration updates preserve unrelated settings and file permissions',async()=>{const path=join(dir,'private.env');await writeFile(path,'# local\nLIVE_SEND_ENABLED=false\nTELEGRAM_BOT_TOKEN=old\n');await savePrivateEnvironment({TELEGRAM_BOT_TOKEN:token},path);const text=await readFile(path,'utf8');assert(text.includes('LIVE_SEND_ENABLED=false'));assert(text.includes('TELEGRAM_BOT_TOKEN="'+token+'"'));assert(!text.includes('TOKEN=old'));assert.equal((await stat(path)).mode&0o777,0o600);assert(!(await readdir(dir)).some(x=>x.endsWith('.tmp')))});
+test('newline injection and symlink credential destinations are rejected',async()=>{await assert.rejects(()=>savePrivateEnvironment({TELEGRAM_BOT_TOKEN:'bad\nLIVE_SEND_ENABLED=true'},join(dir,'bad.env')),/Invalid configuration/);const target=join(dir,'target'),link=join(dir,'link');await writeFile(target,'original');await symlink(target,link);await assert.rejects(()=>savePrivateEnvironment({GOOGLE_CLIENT_ID:'test'},link),/regular local file/);assert.equal(await readFile(target,'utf8'),'original')});

@@ -14,6 +14,7 @@ export interface Message {
   text: string;
   at: string;
   sender?: string;
+  authorship?: string;
 }
 export interface Contact {
   id: string;
@@ -22,6 +23,9 @@ export interface Contact {
   relationship: Relationship;
   color: string;
   note: string;
+  voiceContactId?: string;
+  relationshipOrigin?: "manual" | "learned" | "linked";
+  relationshipEstimate?: { relationship: string; source:string; score:number; reasons:string[]; messages:number; scoreLabel?:string };
 }
 export interface Conversation {
   id: string;
@@ -35,6 +39,10 @@ export interface Conversation {
   draft?: string;
   external?: Record<string, string>;
   deliveredAt?: string;
+  supersededBy?: string;
+  reviewReason?: string;
+  evidenceRole?: "reference";
+  referenceAuthor?: string;
 }
 export interface Style {
   formality: number;
@@ -62,6 +70,7 @@ export interface Event {
 }
 export interface State {
   version: number;
+  styleRevision?:number;
   owner: string;
   contacts: Contact[];
   conversations: Conversation[];
@@ -86,6 +95,7 @@ export interface State {
     edited: string;
     at: string;
   }>;
+  learning?: {enabled?:boolean;learnedAt?:string;signature?:string;passageCount?:number;topicCount?:number;trainingChats?:number;ignoredContextIds?:string[];analysisVersion?:number;analyzedMessages?:number;pairedReplies?:number};
 }
 export interface Decision {
   action: string;

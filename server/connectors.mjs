@@ -6,6 +6,7 @@ import {
 } from "node:crypto";
 import { getMeta, setMeta, seal, unseal, saveState } from "./store.mjs";
 import { uid } from "../shared/engine.mjs";
+import { inferRelationship } from "../shared/relationship-learning.mjs";
 export const redirectUri = () =>
   process.env.GOOGLE_REDIRECT_URI ||
   "http://127.0.0.1:8787/auth/google/callback";
@@ -27,8 +28,18 @@ export async function jsonRequest(url, options = {}) {
   return res.json();
 }
 export function connectorStatus() {
+  const telegramIdentity = getMeta("telegram-identity");
+  const telegramVerified = !!(
+    process.env.TELEGRAM_BOT_TOKEN &&
+    telegramIdentity?.fingerprint ===
+      createHash("sha256").update(process.env.TELEGRAM_BOT_TOKEN).digest("hex")
+  );
   return {
-    telegram: { configured: !!process.env.TELEGRAM_BOT_TOKEN },
+    telegram: {
+      configured: !!process.env.TELEGRAM_BOT_TOKEN,
+      verified: telegramVerified,
+      username: telegramVerified ? telegramIdentity.username : null,
+    },
     gmail: {
       configured: !!(
         process.env.GOOGLE_CLIENT_ID &&
@@ -36,6 +47,7 @@ export function connectorStatus() {
         /^[a-f\d]{64}$/i.test(process.env.TOKEN_ENCRYPTION_KEY || "")
       ),
       authorized: !!getMeta("google-tokens"),
+      email: getMeta("google-profile")?.emailAddress || null,
     },
     whatsapp: {
       configured: !!(
@@ -96,6 +108,16 @@ export async function oauthComplete(code, verifier) {
     throw Error(
       "Google did not return a refresh token. Revoke the old grant and authorize again.",
     );
+  const profile = await jsonRequest(
+    "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+    { headers: { Authorization: `Bearer ${tokens.access_token}` } },
+  );
+  if (typeof profile.emailAddress !== "string")
+    throw Error("Gmail did not return a mailbox identity.");
+  setMeta("google-profile", {
+    emailAddress: profile.emailAddress,
+    verifiedAt: new Date().toISOString(),
+  });
   setMeta(
     "google-tokens",
     seal({ ...tokens, expires_at: Date.now() + tokens.expires_in * 1000 }),
@@ -153,11 +175,10 @@ export function ingestMessage(state, incoming) {
     };
     state.contacts.push(contact);
   }
-  const previous = state.conversations
-    .filter((c) => c.contactId === contact.id)
-    .flatMap((c) => c.messages)
-    .filter((m) => m.direction === "outbound")
-    .slice(-15);
+  const policy=getMeta("automation-policy");
+  const linked=incoming.platform==="Gmail"?policy?.gmail?.recipients.find(r=>r.email.toLowerCase()===incoming.senderId.toLowerCase()):incoming.platform==="Telegram"?policy?.telegram?.people.find(r=>r.chatId===String(incoming.senderId)):null;
+  const voice=linked?.voiceContactId&&state.contacts.find(c=>c.id===linked.voiceContactId);
+  if(voice){contact.voiceContactId=voice.id;contact.relationship=voice.relationship;contact.relationshipOrigin="linked";contact.note=`Voice linked by you to ${voice.name}`;}
   state.conversations.unshift({
     id: uid(),
     contactId: contact.id,
@@ -167,7 +188,6 @@ export function ingestMessage(state, incoming) {
     status: "pending",
     createdAt: incoming.at,
     messages: [
-      ...previous.map((m) => ({ ...m, id: uid() })),
       {
         id: uid(),
         direction: "inbound",
@@ -181,6 +201,11 @@ export function ingestMessage(state, incoming) {
       ...incoming.external,
     },
   });
+  if(!contact.voiceContactId&&contact.relationshipOrigin!=="manual"){
+    const estimate=inferRelationship(state,state.conversations[0]);
+    contact.relationship=estimate.relationship;contact.relationshipOrigin="learned";contact.relationshipEstimate=estimate;
+    contact.note=estimate.relationship==="Unknown"?"Learning the relationship from this conversation":"Relationship tone learned automatically from conversation";
+  }
   return true;
 }
 export async function syncTelegram(state) {
@@ -216,7 +241,7 @@ export async function syncTelegram(state) {
       m?.text &&
       m.chat?.type === "private" &&
       !m.from?.is_bot &&
-      (!allow.length || allow.includes(String(m.chat.id)))
+      (process.env.TELEGRAM_ALLOW_ALL === "true" || !allow.length || allow.includes(String(m.chat.id)))
     ) {
       const business = m.business_connection_id
         ? getMeta(`tg-business:${m.business_connection_id}`)
@@ -390,7 +415,7 @@ export function ingestMeta(state, payload) {
   }
   return count;
 }
-export function buildReplyMime(c, text) {
+export function buildReplyMime(c, text, options = {}) {
   const to = c.external.email;
   if (!/^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i.test(to || ""))
     throw Error("Invalid stored recipient.");
@@ -405,6 +430,7 @@ export function buildReplyMime(c, text) {
     "Content-Type: text/plain; charset=UTF-8",
     "Content-Transfer-Encoding: base64",
   ];
+  if(options.automatic)headers.push("Auto-Submitted: auto-replied", "X-Auto-Response-Suppress: All");
   if (c.external.rfcMessageId) {
     headers.push(
       `In-Reply-To: ${clean(c.external.rfcMessageId)}`,
@@ -425,49 +451,45 @@ export function assertDeliveryAllowed(c) {
     throw Error("Live sending is disabled.");
   if (c.source !== "live" || !c.external?.messageId)
     throw Error("A verified live incoming message is required.");
+  const policy = getMeta("automation-policy");
   if (c.platform === "Telegram") {
     if (!process.env.TELEGRAM_BOT_TOKEN)
       throw Error("Telegram is not configured.");
-    if (
+    if (policy ? !policy.telegram?.enabled || (policy.telegram.mode !== "all" &&
+      !policy.telegram.people?.some(person => String(person.chatId) === String(c.external.chatId))) : (
+      process.env.TELEGRAM_ALLOW_ALL !== "true" &&
       !(process.env.TELEGRAM_ALLOWED_CHAT_IDS || "")
         .split(",")
         .map((x) => x.trim())
-        .includes(c.external.chatId)
-    )
+        .includes(String(c.external.chatId))))
       throw Error(
-        "Add this chat ID to TELEGRAM_ALLOWED_CHAT_IDS before delivery.",
+        "Enable Telegram replies and save this person in Reply permissions before delivery.",
       );
   } else if (c.platform === "Gmail") {
     if (!getMeta("google-tokens"))
       throw Error("Authorize your Google account first.");
-    if (
+    const address = c.external.email?.trim().toLowerCase();
+    if (policy ? !policy.gmail?.enabled || !policy.gmail.recipients?.some(
+      person => person.email?.trim().toLowerCase() === address) : (
       !(process.env.GMAIL_ALLOWED_RECIPIENTS || "")
         .split(",")
         .map((x) => x.trim().toLowerCase())
-        .includes(c.external.email?.toLowerCase())
-    )
+        .includes(address)))
       throw Error(
-        "Add this recipient to GMAIL_ALLOWED_RECIPIENTS before delivery.",
+        "Enable Gmail replies and save this exact sender address in Reply permissions before delivery.",
       );
   } else
     throw Error("Live delivery is implemented for Telegram and Gmail only.");
 }
-export async function deliver(c, text) {
+export async function deliver(c, text, options = {}) {
   if (process.env.LIVE_SEND_ENABLED !== "true")
     throw Error(
       "Live sending is disabled. Set LIVE_SEND_ENABLED=true only after testing with your own accounts.",
     );
   if (c.source !== "live" || !c.external?.messageId)
     throw Error("Only a verified live incoming message can be replied to.");
+  assertDeliveryAllowed(c);
   if (c.platform === "Telegram") {
-    const allow = (process.env.TELEGRAM_ALLOWED_CHAT_IDS || "")
-      .split(",")
-      .map((x) => x.trim())
-      .filter(Boolean);
-    if (!allow.includes(c.external.chatId))
-      throw Error(
-        "Add this chat ID to TELEGRAM_ALLOWED_CHAT_IDS before delivery.",
-      );
     if (c.external.businessConnectionId) {
       const business = getMeta(
         `tg-business:${c.external.businessConnectionId}`,
@@ -501,15 +523,8 @@ export async function deliver(c, text) {
     return data.result.message_id;
   }
   if (c.platform === "Gmail") {
-    const allow = (process.env.GMAIL_ALLOWED_RECIPIENTS || "")
-      .split(",")
-      .map((x) => x.trim().toLowerCase())
-      .filter(Boolean);
-    if (!allow.includes(c.external.email.toLowerCase()))
-      throw Error(
-        "Add this recipient to GMAIL_ALLOWED_RECIPIENTS before delivery.",
-      );
     const token = await googleToken();
+    assertDeliveryAllowed(c);
     const data = await jsonRequest(
       "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
       {
@@ -520,7 +535,7 @@ export async function deliver(c, text) {
         },
         body: JSON.stringify({
           threadId: c.external.threadId,
-          raw: Buffer.from(buildReplyMime(c, text)).toString("base64url"),
+          raw: Buffer.from(buildReplyMime(c, text, options)).toString("base64url"),
         }),
       },
     );

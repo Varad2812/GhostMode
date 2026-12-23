@@ -1,0 +1,10 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {zipSync,strToU8} from 'fflate';
+import {extractWhatsAppZip,readImportFile,MAX_IMPORT_BYTES} from '../shared/import-file.mjs';
+const text='[04/12/26, 18:00:00] Varad: bhai kal dekhte hai 🙌\n[04/12/26, 18:01:00] Alex: okay';
+test('iPhone ZIP imports preserve multilingual chat text and ignore media/metadata',()=>{const archive=zipSync({'_chat.txt':strToU8(text),'image.jpg':new Uint8Array([1,2,3]),'__MACOSX/._chat.txt':strToU8('metadata')});assert.equal(extractWhatsAppZip(archive).text,text)});
+test('archives with multiple chat texts require deliberate separate imports',()=>{assert.throws(()=>extractWhatsAppZip(zipSync({'one.txt':strToU8(text),'two.txt':strToU8(text)})),/multiple text chats/)});
+test('missing chat text and corrupt ZIPs fail usefully',()=>{assert.throws(()=>extractWhatsAppZip(zipSync({'image.jpg':new Uint8Array([1])})),/No chat text/);assert.throws(()=>extractWhatsAppZip(new Uint8Array([1,2,3,4])),/readable|No chat text/)});
+test('expanded text size is bounded even for highly compressed archives',()=>{const archive=zipSync({'_chat.txt':strToU8('x'.repeat(MAX_IMPORT_BYTES+1))});assert(archive.length<MAX_IMPORT_BYTES);assert.throws(()=>extractWhatsAppZip(archive),/larger than|exceeds/)});
+test('ZIP input is only accepted for the WhatsApp importer',async()=>{const file=new File([zipSync({'_chat.txt':strToU8(text)})],'WhatsApp Chat.zip');assert.equal(await readImportFile(file,'whatsapp'),text);await assert.rejects(()=>readImportFile(file,'telegram'),/Choose WhatsApp/)});

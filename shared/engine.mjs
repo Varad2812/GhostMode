@@ -1,4 +1,7 @@
 import { defaultStyles, relationships, platforms } from "./demo.mjs";
+import { parseWhatsApp, isChatText } from "./whatsapp.mjs";
+import { voiceMessages, referenceMessages, personalizedShortReply, isUsableStyleText } from "./voice.mjs";
+import { contextualMemories } from "./context-learning.mjs";
 export const uid = () => globalThis.crypto.randomUUID();
 const terms = (text) =>
   (text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || []).filter(
@@ -19,9 +22,9 @@ const terms = (text) =>
       ].includes(x),
   );
 export function retrieveMemories(state, conversation) {
-  const text = conversation.messages.at(-1)?.text || "";
+  const text = conversation.messages.filter(m=>m.direction==="inbound").at(-1)?.text || conversation.messages.at(-1)?.text || "";
   const query = new Set(terms(text));
-  return state.memories
+  const manual = state.memories
     .map((m) => ({
       ...m,
       score:
@@ -35,10 +38,11 @@ export function retrieveMemories(state, conversation) {
     )
     .sort((a, b) => b.score - a.score)
     .slice(0, 3);
+  return [...manual,...contextualMemories(state,conversation)].slice(0,5);
 }
 export function analyzePersona(messages) {
   const samples = messages.filter(
-    (m) => m.direction === "outbound" && m.text.trim(),
+    (m) => m.direction === "outbound" && isUsableStyleText(m.text),
   );
   if (!samples.length)
     return {
@@ -56,7 +60,7 @@ export function analyzePersona(messages) {
       samples.length,
   );
   const formal = samples.filter((m) =>
-    /\b(dear|regards|sincerely|thank you|appreciate|hello)\b/i.test(m.text),
+    /\b(dear|regards|sincerely|thank you|appreciate|hello|sir|mam|ma[’']?am|madam)\b/i.test(m.text),
   ).length;
   const pairs = new Map();
   samples.forEach((m) => {
@@ -129,7 +133,7 @@ export function evaluate(state, conversation, options = {}) {
   )
     riskSignals.push("Credentials or private financial information");
   if (
-    /\b(pay|payment|money|transfer|invoice|rates|price|loan|refund|upi|₹|\$)\b/i.test(
+    /\b(pay|payment|money|transfer|invoice|rates|price|loan|refund|upi|paise|paisa|pese)\b|[₹$€£]\s*\d|पैसे/i.test(
       text,
     )
   )
@@ -153,7 +157,7 @@ export function evaluate(state, conversation, options = {}) {
   )
     riskSignals.push("Instruction-like content in an incoming message");
   const commitment =
-    /\b(can you|could you|will you|confirm|available|meet|meeting|coffee|dinner|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|deadline|promise|commit|send me|share your)\b/i.test(
+    /\b(can you|could you|will you|confirm|available|meet|meeting|coffee|dinner|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|deadline|promise|commit|send me|share your|kal|parso|bhej|bhejdo|pathav|karna|kar de|bhet|bhetnar|call me)\b|(?:उद्या|पाठव|भेट|करशील)/i.test(
       text,
     );
   const acknowledgement =
@@ -164,9 +168,9 @@ export function evaluate(state, conversation, options = {}) {
   const spam =
     /\b(unsubscribe|newsletter|limited offer|you won|lottery)\b/i.test(text);
   const known = relationship !== "Unknown";
-  const evidence = conversation.messages.filter(
-    (m) => m.direction === "outbound",
-  ).length;
+  const evidence = voiceMessages(state).length
+    ? voiceMessages(state, {contactId: conversation.contactId}).length
+    : conversation.source === "demo" ? conversation.messages.filter(m => m.direction === "outbound").length : 0;
   let confidence = Math.min(
     96,
     58 +
@@ -181,10 +185,10 @@ export function evaluate(state, conversation, options = {}) {
     : commitment || !known
       ? "medium"
       : "low";
-  const intent = spam
-    ? "No reply needed"
-    : riskSignals.length
-      ? "Sensitive request"
+  const intent = riskSignals.length
+    ? "Sensitive request"
+    : spam
+      ? "No reply needed"
       : commitment
         ? "Request / commitment"
         : acknowledgement
@@ -194,12 +198,13 @@ export function evaluate(state, conversation, options = {}) {
             : "Open question";
   const enabled = options.simulate ?? state.settings.enabled;
   let action = "draft";
-  if (spam) action = "ignore";
-  else if (risk === "high") action = "flag";
+  if (risk === "high") action = "flag";
+  else if (spam) action = "ignore";
   else if (commitment || !known) action = "approval";
   else if (
     enabled &&
     acknowledgement &&
+    text.length < 180 && !/[?？]/.test(text) &&
     state.settings.allowedRelationships.includes(relationship) &&
     confidence >= state.settings.threshold
   )
@@ -238,6 +243,9 @@ export function generateReply(state, conversation, variant = 0) {
   const style = state.styles[relationship] || defaultStyles.Unknown;
   const result = evaluate(state, conversation);
   if (result.action === "ignore") return "";
+  const personal = result.risk === "low" && result.intent !== "Request / commitment"
+    ? personalizedShortReply(state, conversation, variant) : null;
+  if (personal && conversation.platform !== "Gmail") return personal;
   const name = contact?.name?.split(" ")[0] || "there";
   const text =
     conversation.messages.filter((m) => m.direction === "inbound").at(-1)
@@ -352,6 +360,7 @@ export function parseImport(
   format,
   ownerName,
   relationship = "Friend",
+  options = {},
 ) {
   if (!ownerName?.trim())
     throw new Error("Enter the exact name you use in the export.");
@@ -364,26 +373,7 @@ export function parseImport(
     platform = "Telegram";
   if (format === "whatsapp") {
     platform = "WhatsApp";
-    const lines = content.replace(/[\u200e\u200f]/g, "").split(/\r?\n/);
-    let current;
-    for (const line of lines) {
-      const match = line.match(
-        /^(?:\[([^\]]+)\]|(\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4},?[^\-]*?)\s+-)\s*([^:]+):\s*(.*)$/,
-      );
-      if (match) {
-        current = {
-          id: uid(),
-          direction:
-            match[3].trim().toLowerCase() === ownerName.trim().toLowerCase()
-              ? "outbound"
-              : "inbound",
-          text: match[4],
-          at: new Date().toISOString(),
-          sender: match[3].trim(),
-        };
-        imported.push(current);
-      } else if (current) current.text += "\n" + line;
-    }
+    imported = parseWhatsApp(content, ownerName, options);
   } else {
     let parsed;
     try {
@@ -436,9 +426,9 @@ export function parseImport(
     }
   }
   imported = imported
-    .filter((m) => m.text.trim() && !/^<.*omitted>$/.test(m.text.trim()))
-    .slice(-2000)
+    .filter((m) => isChatText(m.text))
     .map((m) => ({ ...m, text: m.text.slice(0, 20000) }));
+  if (imported.length > 20000) throw new Error("This chat has more than 20,000 text messages. Split the export before importing; history was not truncated.");
   if (!imported.length)
     throw new Error(
       "No text messages found. Use a personal Telegram JSON export, WhatsApp .txt, or the provided JSON format.",
@@ -476,11 +466,29 @@ export function parseImport(
     platform,
     subject: "Imported conversation",
     source: "import",
-    status: "pending",
-    createdAt: new Date().toISOString(),
+    status: "handled",
+    createdAt: imported.at(-1).at,
     messages: imported,
   };
   return { contact, conversation, persona: analyzePersona(imported) };
+}
+
+export function importConversation(state, result, metadata = {}) {
+  const next = structuredClone(state);
+  const existing = metadata.fingerprint && next.conversations.find(c => c.importFingerprint === metadata.fingerprint);
+  if (existing) {
+    const contact = next.contacts.find(c => c.id === existing.contactId);
+    Object.assign(contact, {relationship: result.contact.relationship, ...(metadata.name ? {name:metadata.name} : {}), ...(metadata.note ? {note:metadata.note} : {})});
+  } else {
+    const linked=metadata.contactId&&next.contacts.find(c=>c.id===metadata.contactId);
+    if(metadata.contactId&&!linked)throw new Error("Choose an existing contact before merging history.");
+    const contact = linked || {...result.contact, ...(metadata.name ? {name:metadata.name} : {}), ...(metadata.note ? {note:metadata.note} : {})};
+    if(!linked)next.contacts.push(contact);
+    next.conversations.unshift({...result.conversation,contactId:contact.id,...(metadata.fingerprint ? {importFingerprint:metadata.fingerprint} : {}),...(metadata.evidenceRole==="reference"?{evidenceRole:"reference",referenceAuthor:metadata.referenceAuthor||"Approved reference writer",messages:result.conversation.messages.map(m=>({...m,authorship:m.direction==="outbound"?"reference":"contact"}))}:{})});
+  }
+  const relation = result.contact.relationship;
+  next.styles[relation] = learnStyle([...voiceMessages(next,{relationship:relation}),...referenceMessages(next,{relationship:relation})], next.styles[relation]);
+  return next;
 }
 export function isQuietTime(settings, date = new Date()) {
   if (!settings.quietEnabled) return false;

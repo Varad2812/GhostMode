@@ -1,0 +1,20 @@
+.lab-history {
+  border: 1px solid #dce4d2;
+  border-radius: 10px;
+  padding: 14px;
+  background: #f6f8f1;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.lab-history-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+.lab-history-heading button { color: #587244; font-size: .875rem; text-decoration: underline; text-underline-offset: 3px; }
+.lab-turn { margin: 10px 32px 10px 0; padding: 10px 12px; background: #fff; border: 1px solid #e0e7d7; border-radius: 9px 9px 9px 2px; }
+.lab-turn.outbound { margin-right: 0; margin-left: 32px; background: #eaf0df; border-radius: 9px 9px 2px 9px; }
+.lab-turn small { display: block; font-size: .75rem; color: #7b8d69; margin-bottom: 4px; }
+.lab-turn p { color: #425237; font-size: 1rem; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+.draft-review-panel { border: 1px solid #dce4d2; background: #f6f8f1; border-radius: 10px; padding: 18px; margin: 20px 0; }
+.draft-review-panel h4 { margin-bottom: 8px; }
+.draft-review-panel p, .draft-review-panel small { color: #5c6854; line-height: 1.5; }
+.draft-review-panel label { display: grid; gap: 8px; margin: 14px 0; }
+.draft-review-panel textarea { width: 100%; resize: vertical; }
+.draft-review-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }

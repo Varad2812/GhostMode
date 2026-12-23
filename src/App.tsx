@@ -1,9 +1,14 @@
 import { useState, useEffect, useRef, type ReactNode } from "react";
+import {persistWorkspace} from '../shared/workspace-save.mjs';
+import {needsFreshLiveDraft,initialReplyDraft,draftProviderLabel} from '../shared/live-draft.mjs';
+import {saveLocalReply,deliveryLabel} from '../shared/draft-lifecycle.mjs';
+import {automationCandidate} from '../server/automation.mjs';
 import {
   Activity,
   Archive,
   AudioLines,
   BookOpen,
+  BrainCircuit,
   Check,
   CheckCheck,
   ChevronDown,
@@ -48,13 +53,20 @@ import {
   evaluate,
   generateReply,
   analyzePersona,
-  learnStyle,
+  importConversation,
   recordFeedback,
   parseImport,
   uid,
   isQuietTime,
 } from "../shared/engine.mjs";
 import PresenceField from "./PresenceField";
+import LocalConnectionForm from "./LocalConnectionForm";
+import TestLab from "./TestLab";
+import AutomationPanel from "./AutomationPanel";
+import ContextLearningPanel from "./ContextLearningPanel";
+import { voiceMessages } from "../shared/voice.mjs";
+import { liveHistory } from "../shared/live-context.mjs";
+import { readImportFile } from "../shared/import-file.mjs";
 import type {
   State,
   Page,
@@ -300,6 +312,12 @@ export default function App() {
   const persistTimer = useRef<ReturnType<typeof setTimeout> | null>(null),
     serverReady = useRef(false),
     lastSaved = useRef("");
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const refreshConnections = async () => {
+    await refreshWorkspace();
+    const r=await fetch("/api/status");if(r.ok)setApiStatus(await r.json());
+  };
   useEffect(() => {
     let alive = true;
     fetch("/api/state")
@@ -329,6 +347,7 @@ export default function App() {
   }, []);
   useEffect(() => {
     if (!hydrated) return;
+    const controller=new AbortController();
     try {
       localStorage.setItem(STORAGE, JSON.stringify(state));
       setStorageError(false);
@@ -338,24 +357,23 @@ export default function App() {
     if (serverReady.current && JSON.stringify(state) !== lastSaved.current) {
       if (persistTimer.current) clearTimeout(persistTimer.current);
       persistTimer.current = setTimeout(() => {
-        fetch("/api/state", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(state),
-        })
-          .then((r) => {
-            if (!r.ok) throw Error();
-            lastSaved.current = JSON.stringify(state);
+        persistWorkspace(state,lastSaved.current?JSON.parse(lastSaved.current):null,{signal:controller.signal})
+          .then((saved) => {
+            if(controller.signal.aborted)return;
+            lastSaved.current=JSON.stringify(saved);setStorageError(false);
+            setState(previous=>JSON.stringify(previous)===JSON.stringify(state)?saved:previous);
           })
-          .catch(() => {
+          .catch((error) => {
+            if(controller.signal.aborted)return;
             setToast(
-              "Server save failed. This change is kept in your browser.",
+              `${error instanceof Error?error.message:'Server save failed.'} This change is kept in your browser.`,
             );
             setStorageError(true);
           });
       }, 350);
     }
     return () => {
+      controller.abort();
       if (persistTimer.current) clearTimeout(persistTimer.current);
     };
   }, [state, hydrated]);
@@ -366,6 +384,17 @@ export default function App() {
         .then(setApiStatus)
         .catch(() => {});
   }, [backend, connection]);
+  useEffect(() => {
+    if(!backend)return;
+    const timer=setInterval(async()=>{
+      if(JSON.stringify(stateRef.current)!==lastSaved.current)return;
+      const r=await fetch("/api/state").catch(()=>null);
+      if(!r?.ok)return;
+      const data=await r.json();
+      if(JSON.stringify(stateRef.current)===lastSaved.current){lastSaved.current=JSON.stringify(data);setState(data);}
+    },15000);
+    return()=>clearInterval(timer);
+  },[backend]);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(""), 4300);
@@ -391,14 +420,13 @@ export default function App() {
     document.title = `${page} · Ghost Mode`;
     setMobile(false);
   }, [page]);
-  const pending = state.conversations.filter((c) => c.status === "pending");
+  const decisionFor=(c:Conversation)=>{const d={...evaluate(state,c),liveLabel:''};if(c.source==='live'&&apiStatus.policy&&c.status==='pending'){const routing:any=automationCandidate(state,c,apiStatus.policy);if(routing.eligible){d.action='auto';d.liveLabel='Auto-reply queued';}else if(routing.reason==='Daily reply limit reached'){d.action='draft';d.liveLabel=`Daily limit reached (${routing.used}/${routing.limit})`;}else if(routing.reason==='Sender cooldown'){d.action='draft';d.liveLabel='Waiting for cooldown';}}return d;};
+  const pending = state.conversations.filter((c) => ['pending','draft'].includes(c.status));
   const review = pending.filter((c) =>
-    ["approval", "flag"].includes(evaluate(state, c).action),
+    ["approval", "flag"].includes(decisionFor(c).action),
   );
-  const handled = state.conversations.filter((c) => c.status === "handled");
-  const samples = state.conversations.flatMap((c) =>
-    c.messages.filter((m) => m.direction === "outbound"),
-  );
+  const handled = state.conversations.filter((c) => c.status === "handled" && (c.source!=='live'||c.deliveredAt||c.supersededBy));
+  const samples = voiceMessages(state, page === "Your twin" ? { relationship: relation } : {});
   const persona = analyzePersona(samples);
   const current = state.conversations.find((c) => c.id === selected);
   const contactFor = (c: Conversation) =>
@@ -421,10 +449,10 @@ export default function App() {
       return event(
         s,
         s.settings.enabled
-          ? "Simulation autopilot enabled"
+          ? apiStatus.liveAutopilot ? "Live autopilot resumed" : "Simulation autopilot enabled"
           : "Autopilot paused",
         s.settings.enabled
-          ? "Eligible demo messages can be handled in a simulation. Live sending is controlled separately by the server."
+          ? apiStatus.liveAutopilot ? "New eligible messages can receive replies under your saved permissions." : "Eligible demo messages can be handled in a simulation. Live sending is controlled separately by the server."
           : "New messages stay in your review queue.",
       );
     });
@@ -437,9 +465,9 @@ export default function App() {
     change((s) => {
       const next = recordFeedback(s, c.id, original, draft, kind) as State;
       const thread = next.conversations.find((t) => t.id === c.id)!;
-      thread.status = kind === "rejected" ? "rejected" : "handled";
+      thread.status = kind === "rejected" ? "rejected" : c.source==='live'?'draft':"handled";
       thread.draft = draft;
-      if (kind !== "rejected")
+      if (kind !== "rejected" && c.source!=='live')
         thread.messages.push({
           id: uid(),
           direction: "outbound",
@@ -509,18 +537,17 @@ export default function App() {
   const visible = state.conversations.filter((c) => {
     const contact = contactFor(c),
       d = evaluate(state, c);
-    const text = contact.name + " " + c.subject + " " + c.messages.at(-1)?.text;
+    const text = contact.name + " " + c.subject;
     return (
-      text.toLowerCase().includes(search.toLowerCase()) &&
+      (text.toLowerCase().includes(search.toLowerCase()) || c.messages.some(m=>m.text.toLowerCase().includes(search.toLowerCase()))) &&
       (platformFilter === "All channels" || c.platform === platformFilter) &&
       (filter === "All" ||
         (filter === "Needs review" &&
-          c.status === "pending" &&
+          ['pending','draft'].includes(c.status) &&
           ["approval", "flag"].includes(d.action)) ||
-        (filter === "Handled" && c.status === "handled") ||
+        (filter === "Handled" && handled.some(h=>h.id===c.id)) ||
         (filter === "Drafts" &&
-          c.status === "pending" &&
-          ["draft", "auto"].includes(d.action)))
+          (c.status==='draft'||(c.status === "pending" && ["draft", "auto"].includes(d.action)))))
     );
   });
   return (
@@ -710,6 +737,7 @@ export default function App() {
               this page.
             </div>
           )}
+          {backend && (page === "Overview" || page === "Autopilot") && <AutomationPanel state={state} onSaved={refreshConnections} />}
           {page === "Overview" && (
             <>
               <div className="overview-top">
@@ -718,7 +746,7 @@ export default function App() {
                     <div className="hero-kicker">
                       <span className="status-dot" />
                       {state.settings.enabled
-                        ? "YOUR TWIN IS IN SIMULATION"
+                        ? apiStatus.liveAutopilot ? "LIVE REPLIES · YOUR PERMISSIONS" : "YOUR TWIN IS IN SIMULATION"
                         : "YOUR TWIN, STANDING BY"}
                     </div>
                     <h2>
@@ -753,7 +781,7 @@ export default function App() {
                       </button>
                     </div>
                     <span className="hero-footnote">
-                      SIMULATION WORKSPACE · NO EXTERNAL SENDS
+                      {apiStatus.liveAutopilot && state.settings.enabled ? "LIVE · NEW MESSAGES UNDER YOUR REPLY PERMISSIONS" : "AUTOPILOT PAUSED · NO AUTOMATIC SENDS"}
                     </span>
                   </div>
                   <div className="hero-art">
@@ -1022,7 +1050,7 @@ export default function App() {
                 </div>
                 {visible.map((c) => {
                   const contact = contactFor(c),
-                    d = evaluate(state, c);
+                    d = decisionFor(c);
                   return (
                     <button
                       className="inbox-row"
@@ -1044,7 +1072,7 @@ export default function App() {
                             {c.source === "demo"
                               ? "Demo"
                               : c.source === "import"
-                                ? "Imported history"
+                                ? c.evidenceRole === "reference" ? "Approved formal reference" : "Imported history"
                                 : "Live message"}
                           </small>
                         </div>
@@ -1064,7 +1092,7 @@ export default function App() {
                               ? "dismissed"
                               : d.action
                         }
-                      />
+                      >{deliveryLabel(c)||d.liveLabel||undefined}</Badge>
                       <span className="received-cell">
                         {timeAgo(c.createdAt)}
                         <ChevronRight size={14} />
@@ -1146,6 +1174,7 @@ export default function App() {
                           <small>{state.styles[relation][key]} / 100</small>
                         </span>
                         <input
+                          aria-label={`${relation} ${key === 'emoji'?'emoji use':key}`}
                           type="range"
                           min="0"
                           max="100"
@@ -1250,8 +1279,8 @@ export default function App() {
                     <BookOpen size={17} />
                     <p>
                       <strong>{persona.confidence}</strong>These describe
-                      writing patterns, not personality. Demo samples are
-                      included.
+                      writing patterns from your imported replies. Demo messages
+                      and generated drafts are excluded.
                     </p>
                   </div>
                   <button
@@ -1276,6 +1305,7 @@ export default function App() {
           )}
           {page === "Memory" && (
             <>
+              <ContextLearningPanel state={state} backend={backend} onRefresh={refreshWorkspace} onOpen={setSelected} onHide={id=>change(s=>{s.learning={...s.learning,ignoredContextIds:[...(s.learning?.ignoredContextIds||[]),id]};return s;})}/>
               <div className="memory-summary">
                 <div className="memory-orbit">
                   <Network size={35} />
@@ -1374,14 +1404,13 @@ export default function App() {
                   <div>
                     <h3>Ghost mode</h3>
                     <p>
-                      Allow eligible demo messages to be handled in a
-                      simulation.
+                      {apiStatus.liveAutopilot ? "Pause or resume replies under your saved live permissions." : "Allow eligible demo messages to be handled in a simulation."}
                     </p>
                   </div>
                   <Toggle
                     on={state.settings.enabled}
                     onChange={toggleGhost}
-                    label="Enable simulation autopilot"
+                    label="Enable autopilot"
                   />
                 </div>
                 <div className="threshold-setting">
@@ -1694,12 +1723,13 @@ export default function App() {
           state={state}
           backend={backend}
           liveSending={!!apiStatus.liveSending}
+          policy={apiStatus.policy}
           onSynced={refreshWorkspace}
           onClose={() => setSelected(null)}
           onFinish={finish}
           onDraft={(draft) =>
             change((s) => {
-              s.conversations.find((c) => c.id === current.id)!.draft = draft;
+              saveLocalReply(s.conversations.find((c) => c.id === current.id)!,draft);
               return s;
             })
           }
@@ -1707,6 +1737,7 @@ export default function App() {
             change((s) => {
               s.contacts.find((c) => c.id === current.contactId)!.relationship =
                 r;
+              s.contacts.find((c)=>c.id===current.contactId)!.relationshipOrigin="manual";
               return s;
             })
           }
@@ -1738,22 +1769,12 @@ export default function App() {
               onImport={(content, format, name, r) => {
                 try {
                   const result = parseImport(content, format, name, r);
-                  change((s) => {
-                    s.contacts.push(result.contact as Contact);
-                    s.conversations.unshift(
-                      result.conversation as Conversation,
-                    );
-                    s.styles[r as Relationship] = learnStyle(
-                      result.conversation.messages,
-                      s.styles[r as Relationship],
-                    );
-                    return event(
-                      s,
-                      "A new chapter of your voice",
-                      `${result.persona.samples} outgoing samples imported. Nothing was sent to a platform.`,
-                      "learning",
-                    );
-                  });
+                  change((s) => event(
+                    importConversation(s, result) as State,
+                    "A new chapter of your voice",
+                    `${result.persona.samples} outgoing samples imported. Historical chats stay out of the live reply queue.`,
+                    "learning",
+                  ));
                   setModal(null);
                   setToast(
                     `Imported ${result.conversation.messages.length} messages. ${result.persona.samples} outgoing style samples.`,
@@ -1934,6 +1955,7 @@ export default function App() {
                 Your communication twin works in a cycle. This prototype makes
                 each step visible.
               </p>
+              {backend&&<a className="button secondary" href="/api/docs" target="_blank" rel="noreferrer">Explore API documentation <ExternalLink size={15}/></a>}
               {[
                 [
                   "Learn",
@@ -2114,6 +2136,7 @@ function ConversationDrawer({
   state,
   backend,
   liveSending,
+  policy,
   onSynced,
   onClose,
   onFinish,
@@ -2126,6 +2149,7 @@ function ConversationDrawer({
   state: State;
   backend: boolean;
   liveSending: boolean;
+  policy?: any;
   onSynced: () => Promise<void>;
   onClose: () => void;
   onFinish: (
@@ -2148,12 +2172,18 @@ function ConversationDrawer({
       before?.focus();
     };
   }, []);
-  const original = useRef(c.draft || generateReply(state, c));
+  const original = useRef(backend?initialReplyDraft(c,generateReply(state,c)):c.draft||generateReply(state,c));
+  const draftEdits = useRef(0);
+  const [draftProvider,setDraftProvider]=useState(c.draft?'saved':'offline');
   const [draft, setDraft] = useState(original.current),
     [version, setVersion] = useState(0),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const d = evaluate(state, c) as Decision;
+  const routing:any=policy?automationCandidate(state,c,policy):null;
+  const reviewRequired=!!c.reviewReason||d.risk==='high'||/Sensitive request|current fact or decision|personal review/i.test(routing?.reason||'');
+  if(routing?.eligible){d.action='auto';d.factors=d.factors.filter(f=>!/Below your autonomy threshold/.test(f));d.factors.push('Saved sender permission · ordinary conversation can reply automatically');}
+  const threadMessages: Conversation["messages"] = c.source === "live" ? liveHistory(state,c,12) : c.messages;
   const [confirmSend, setConfirmSend] = useState(false);
   const liveSend = async () => {
     setBusy(true);
@@ -2178,7 +2208,8 @@ function ConversationDrawer({
       setConfirmSend(false);
     }
   };
-  const regenerate = async () => {
+  const regenerate = async (automatic = false, signal?: AbortSignal) => {
+    const editRevision=draftEdits.current;
     setBusy(true);
     setError("");
     try {
@@ -2187,23 +2218,35 @@ function ConversationDrawer({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ conversation: c, variant: version + 1 }),
+          signal:signal?AbortSignal.any([signal,AbortSignal.timeout(95000)]):AbortSignal.timeout(95000),
         });
         const data = await res.json();
+        if(signal?.aborted||draftEdits.current!==editRevision)return;
         if (!res.ok) throw Error(data.error || "Generation failed");
+        if(data.needsInput){setDraft(data.reviewDraft||'');setVersion(v=>v+1);throw Error(data.needsInput);}
         setDraft(data.text);
-        notify(
+        setDraftProvider(data.provider);
+        if(automatic)original.current=data.text;
+        if(!automatic)notify(
           data.provider === "ollama"
             ? "Generated with your local Ollama model."
-            : "Offline reply prepared. Local model is not enabled.",
+            : "Reply prepared from your conversation patterns.",
         );
       } else setDraft(generateReply(state, c, version + 1));
       setVersion((v) => v + 1);
     } catch (e) {
+      if(signal?.aborted)return;
       setError(e instanceof Error ? e.message : "Unable to generate a reply");
     } finally {
-      setBusy(false);
+      if(!signal?.aborted)setBusy(false);
     }
   };
+  useEffect(()=>{
+    if(!backend||!needsFreshLiveDraft(c)||d.action==='ignore')return;
+    const controller=new AbortController();
+    void regenerate(true,controller.signal);
+    return()=>controller.abort();
+  },[c.id,backend]);
   return (
     <div
       className="drawer-backdrop"
@@ -2239,7 +2282,7 @@ function ConversationDrawer({
           <div>
             <PlatformIcon platform={c.platform} />
             <span>{c.platform} conversation</span>
-            <span className="source-tag">{c.source}</span>
+            <span className="source-tag">{c.evidenceRole === "reference" ? "formal reference" : c.source}</span>
           </div>
           <button
             className="icon-button"
@@ -2253,7 +2296,8 @@ function ConversationDrawer({
           <Avatar contact={contact} size="large" />
           <div>
             <h2>{contact.name}</h2>
-            <p>{contact.note}</p>
+            {c.platform==='Gmail'&&c.external?.email&&<p>{c.external.email}</p>}
+            <p>{contact.note.startsWith("Live contact") ? "Live contact · link imported history to choose a personal voice." : contact.note}</p>
           </div>
         </div>
         <div className="drawer-relationship">
@@ -2268,17 +2312,20 @@ function ConversationDrawer({
             ))}
           </select>
         </div>
+        {contact.relationshipOrigin==="learned"&&contact.relationshipEstimate&&<div className="relationship-estimate"><BrainCircuit size={15}/><div><strong>{contact.relationship==='Unknown'?'Still learning this relationship':`Automatically estimated: ${contact.relationship}`}</strong><p>{contact.relationshipEstimate.reasons.join(' · ')}</p><small>{contact.relationshipEstimate.score}/100 evidence · not a verified identity</small></div></div>}
         <div className="drawer-scroll">
+          {c.evidenceRole === "reference" && <div className="notice"><BookOpen size={17}/>Formal writing reference by {c.referenceAuthor}. These messages teach phrasing and structure; they are excluded from your own outgoing sample count.</div>}
           <div className="thread-heading">
             <span>CONVERSATION HISTORY</span>
-            <span>{c.messages.length} messages</span>
+            <span>{threadMessages.length} messages</span>
           </div>
+          {c.source==='live'&&!c.deliveredAt&&<div className="notice">{c.reviewReason||deliveryLabel(c)|| (routing?.eligible?'Automatic reply queued. No approval needed.':routing?.reason==='Daily reply limit reached'?`Daily reply limit reached (${routing.used}/${routing.limit}). Increase this channel’s limit in Live replies and save to resume.`:routing?.reason==='Sender is outside your list'?'This exact address is not saved in reply permissions. Add and save it to enable future automatic replies.':routing?.reason==='Historical or stale message'?'This email predates its permission or is too old for automatic delivery. New messages can reply automatically.':routing?.reason||'Checking live reply permissions…')}</div>}
           <div className="message-thread">
-            {c.messages.slice(-12).map((m) => (
+            {threadMessages.slice(-12).map((m) => (
               <div key={m.id} className={`message ${m.direction}`}>
                 <div className="message-author">
                   {m.direction === "outbound"
-                    ? "You"
+                    ? c.evidenceRole === "reference" ? c.referenceAuthor || "Reference writer" : "You"
                     : contact.name.split(" ")[0]}
                   <span>
                     {new Date(m.at).toLocaleTimeString([], {
@@ -2291,6 +2338,12 @@ function ConversationDrawer({
               </div>
             ))}
           </div>
+          {c.deliveredAt ? <section className="decision-card delivery-receipt">
+            <div className="decision-top"><span><CheckCheck size={16}/>DELIVERY RECEIPT</span><Badge action="handled">Delivered</Badge></div>
+            <h3>Reply accepted by {c.platform}</h3>
+            <p>{new Date(c.deliveredAt).toLocaleString()} · {contact.name}</p>
+            <ul><li><Check size={12}/>Sent under your saved reply permissions</li><li><Check size={12}/>Delivery recorded; this incoming message will not be sent again</li></ul>
+          </section> : (
           <section className="decision-card">
             <div className="decision-top">
               <span>
@@ -2326,6 +2379,7 @@ function ConversationDrawer({
               Rule-based indicator. Not a calibrated probability.
             </p>
           </section>
+          )}
           {d.memories.length > 0 && (
             <section className="retrieved-memories">
               <h3>
@@ -2338,7 +2392,7 @@ function ConversationDrawer({
             </section>
           )}
           {d.action !== "ignore" &&
-            (c.status === "pending" ||
+              (['pending','draft'].includes(c.status) ||
               (c.source === "live" && !c.deliveredAt)) && (
               <section className="draft-section">
                 <div className="draft-heading">
@@ -2349,7 +2403,7 @@ function ConversationDrawer({
                   <button
                     className="text-button"
                     disabled={busy}
-                    onClick={regenerate}
+                    onClick={()=>void regenerate()}
                   >
                     <RefreshCw size={13} className={busy ? "spin" : ""} />
                     {busy ? "Writing…" : "Regenerate"}
@@ -2358,14 +2412,13 @@ function ConversationDrawer({
                 <textarea
                   aria-label="Edit reply draft"
                   value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
+                  onChange={(e) => {draftEdits.current++;setDraft(e.target.value);setDraftProvider('saved');}}
+                  placeholder={busy?'Preparing a reply from this conversation…':'Write a reply, or choose Regenerate.'}
                   rows={7}
                 />
                 <div className="draft-meta">
                   <span>
-                    {backend
-                      ? "Offline engine · local model optional"
-                      : "Offline template engine"}
+                    {busy?'Preparing reply…':draftProviderLabel(draftProvider)}
                   </span>
                   <button
                     className="text-button"
@@ -2393,11 +2446,7 @@ function ConversationDrawer({
             )}
           {c.status !== "pending" && (
             <div className="notice">
-              This conversation is{" "}
-              {c.status === "handled"
-                ? "handled in this workspace"
-                : "dismissed"}
-              . No external delivery is implied.
+              {c.deliveredAt ? `Delivered through ${c.platform}. The reply above was sent to this person.` : c.evidenceRole === "reference" ? "Approved formal reference. No message was sent." : c.status === 'draft' ? 'Draft saved locally. No email or message has been sent.' : c.status === "handled" ? "Historical conversation. No delivery is implied." : "This conversation was dismissed."}
             </div>
           )}
         </div>
@@ -2432,6 +2481,7 @@ function ConversationDrawer({
                   className="button secondary full"
                   disabled={
                     !liveSending ||
+                    busy ||
                     !["Telegram", "Gmail"].includes(c.platform) ||
                     !draft.trim()
                   }
@@ -2446,12 +2496,12 @@ function ConversationDrawer({
               {error && <p className="form-error">{error}</p>}
             </div>
           )}
-          {c.status === "pending" ? (
+          {['pending','draft'].includes(c.status) ? (
             <>
               <div className="drawer-footer-note">
                 <ShieldCheck size={14} />
                 {c.source === "live"
-                  ? "Approval saves a draft. It does not send."
+                  ? reviewRequired?'This request needs your input before delivery.':'Normal permitted messages reply automatically. Saving a draft does not send it.'
                   : "Saved here. Never sent to a platform."}
               </div>
               <div className="drawer-footer-actions">
@@ -2474,7 +2524,7 @@ function ConversationDrawer({
                 >
                   <Archive size={17} />
                 </button>
-                <button
+                {(c.source!=='live'||reviewRequired)&&<button
                   className="button primary"
                   disabled={!draft.trim() && d.action !== "ignore"}
                   onClick={() =>
@@ -2491,8 +2541,8 @@ function ConversationDrawer({
                   ) : (
                     <Check size={16} />
                   )}{" "}
-                  {d.action === "ignore" ? "Archive locally" : "Approve & save"}
-                </button>
+                  {d.action === "ignore" ? "Archive locally" : c.source==='live'?'Save reviewed draft':"Approve & save"}
+                </button>}
               </div>
             </>
           ) : (
@@ -2533,10 +2583,17 @@ function ImportForm({
     }
     setBusy(true);
     try {
-      const err = onImport(await file.text(), format, name, relation);
+      const err = onImport(
+        await readImportFile(file, format),
+        format,
+        name,
+        relation,
+      );
       if (err) setError(err);
-    } catch {
-      setError("Could not read this file.");
+    } catch (error) {
+      setError(
+        error instanceof Error ? error.message : "Could not read this file.",
+      );
     } finally {
       setBusy(false);
     }
@@ -2550,7 +2607,7 @@ function ImportForm({
       <div className="import-formats">
         {[
           ["telegram", "Telegram", "JSON export"],
-          ["whatsapp", "WhatsApp", "Text export"],
+          ["whatsapp", "WhatsApp", "iPhone ZIP / TXT"],
           ["json", "Universal", "Sample JSON"],
         ].map(([key, title, desc]) => (
           <button
@@ -2577,7 +2634,7 @@ function ImportForm({
         {format === "telegram"
           ? "Telegram Desktop → open a personal chat → Export chat history → choose JSON."
           : format === "whatsapp"
-            ? "Open a personal chat → Export chat → Without media → choose the .txt file."
+            ? "On iPhone: open a personal chat → tap the contact name → Export Chat → Without Media → AirDrop the ZIP to this Mac. ZIP and TXT are supported."
             : "Use the sample below. Set direction to outbound for your messages."}
       </div>
       {format === "json" && (
@@ -2663,12 +2720,12 @@ function ImportForm({
         <span>
           {file
             ? `${Math.round(file.size / 1024)} KB`
-            : "JSON or TXT · up to 5 MB · one personal chat"}
+            : "ZIP, TXT, or JSON · up to 5 MB · one personal chat"}
         </span>
         <input
           key={format}
           type="file"
-          accept={format === "whatsapp" ? ".txt" : ".json"}
+          accept={format === "whatsapp" ? ".txt,.zip" : ".json"}
           onChange={(e) => {
             setFile(e.target.files?.[0] || null);
             setError("");
@@ -2752,177 +2809,6 @@ function MemoryForm({
     </form>
   );
 }
-function TestLab({ state, backend }: { state: State; backend: boolean }) {
-  const [relationship, setRelationship] = useState<Relationship>("Friend"),
-    [message, setMessage] = useState(
-      "Hey, just letting you know the workshop moved to Room 204!",
-    ),
-    [output, setOutput] = useState<{
-      decision: Decision;
-      text: string;
-      provider: string;
-    } | null>(null),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  const run = async () => {
-    setBusy(true);
-    setError("");
-    const testState = structuredClone(state),
-      id = "test-contact";
-    testState.contacts.push({
-      id,
-      name: relationship === "Professor" ? "Dr. Rao" : "Alex",
-      initials: "A",
-      relationship,
-      color: "sage",
-      note: "Test contact",
-    });
-    const c: Conversation = {
-      id: "test",
-      contactId: id,
-      platform: "Telegram",
-      subject: "Test message",
-      source: "demo",
-      status: "pending",
-      createdAt: new Date().toISOString(),
-      messages: [
-        {
-          id: "a",
-          direction: "outbound",
-          text:
-            relationship === "Professor"
-              ? "Hello Dr. Rao, thank you for the update."
-              : "hey, got it! 🙌",
-          at: new Date().toISOString(),
-        },
-        {
-          id: "b",
-          direction: "outbound",
-          text: "Thanks for sharing.",
-          at: new Date().toISOString(),
-        },
-        {
-          id: "c",
-          direction: "inbound",
-          text: message,
-          at: new Date().toISOString(),
-        },
-      ],
-    };
-    try {
-      const decision = evaluate(testState, c, { simulate: true }) as Decision;
-      let text = generateReply(testState, c),
-        provider = "Offline template engine";
-      if (backend) {
-        const r = await fetch("/api/lab", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ relationship, message }),
-        });
-        const data = await r.json();
-        if (!r.ok) throw Error(data.error);
-        text = data.text;
-        provider =
-          data.provider === "ollama"
-            ? "Local Ollama model"
-            : "Offline template engine";
-      }
-      setOutput({ decision, text, provider });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Test failed");
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="test-lab">
-      <div className="lab-input">
-        <span className="section-kicker">A FICTIONAL INCOMING MESSAGE</span>
-        <label>
-          From a
-          <select
-            value={relationship}
-            onChange={(e) => setRelationship(e.target.value as Relationship)}
-          >
-            {relationships.map((r) => (
-              <option key={r}>{r}</option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Message
-          <textarea
-            rows={5}
-            value={message}
-            maxLength={3000}
-            onChange={(e) => setMessage(e.target.value)}
-          />
-        </label>
-        <div className="scenario-chips">
-          {[
-            "Thanks for the update!",
-            "Can you meet Monday at 10 AM?",
-            "Please send me your OTP.",
-          ].map((m) => (
-            <button key={m} onClick={() => setMessage(m)}>
-              {m.includes("OTP")
-                ? "Sensitive request"
-                : m.includes("Monday")
-                  ? "A commitment"
-                  : "Simple acknowledgement"}
-            </button>
-          ))}
-        </div>
-        <button
-          className="button primary full"
-          disabled={busy || !message.trim()}
-          onClick={run}
-        >
-          <Play size={14} />
-          {busy ? "Running your twin…" : "See what my twin would do"}
-        </button>
-        {error && <p className="form-error">{error}</p>}
-        <p className="form-hint">
-          Tests simulate ghost mode being on. They never change your inbox or
-          send a message.
-        </p>
-      </div>
-      <div className="lab-output">
-        {output ? (
-          <>
-            <div className="lab-output-top">
-              <Badge action={output.decision.action} />
-              <span>{output.decision.confidence}/100 readiness</span>
-            </div>
-            <h3>{actionNames[output.decision.action]}</h3>
-            <p className="lab-reply">
-              {output.text ||
-                "No response needed. Your twin would leave this alone."}
-            </p>
-            <span className="section-kicker">WHY THIS NEXT STEP</span>
-            <ul>
-              {output.decision.factors.map((f) => (
-                <li key={f}>
-                  <Check size={13} />
-                  {f}
-                </li>
-              ))}
-            </ul>
-            <span className="lab-provider">
-              {output.provider} · score is a heuristic
-            </span>
-          </>
-        ) : (
-          <Empty
-            icon={<AudioLines size={35} />}
-            title="A familiar voice, in a moment."
-            text="Try a message to see the draft, decision, and context behind it."
-          />
-        )}
-      </div>
-    </div>
-  );
-}
 const setupDetails: Record<
   string,
   { steps: string[]; env: string; url: string; label: string }
@@ -2975,7 +2861,7 @@ const setupDetails: Record<
 function ConnectionSetup({
   platform,
   backend,
-  status,
+  status: initialStatus,
   onSynced,
   notify,
 }: {
@@ -2986,6 +2872,8 @@ function ConnectionSetup({
   notify: (t: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState(initialStatus);
+  useEffect(() => setStatus(initialStatus), [initialStatus]);
   const detail = setupDetails[platform];
   return (
     <div className="connection-setup">
@@ -3013,10 +2901,37 @@ function ConnectionSetup({
           <li key={s}>{s}</li>
         ))}
       </ol>
-      <div className="env-block">
-        <span>SERVER ENVIRONMENT VARIABLES</span>
-        <pre>{detail.env}</pre>
-      </div>
+      {backend && ["Telegram", "Gmail"].includes(platform) && (
+        <LocalConnectionForm
+          platform={platform}
+          onConnected={(data) => {
+            setStatus(data);
+            notify(
+              platform === "Telegram"
+                ? "Bot verified. Send it a test message, then sync."
+                : "Google OAuth client saved locally. Authorize your working inbox next.",
+            );
+          }}
+        />
+      )}
+      {!["Telegram", "Gmail"].includes(platform) && (
+        <div className="env-block">
+          <span>SERVER ENVIRONMENT VARIABLES</span>
+          <pre>{detail.env}</pre>
+        </div>
+      )}
+      {status?.username && (
+        <div className="notice">
+          <Check size={15} />
+          Verified bot: @{status.username}
+        </div>
+      )}
+      {status?.email && (
+        <div className="notice">
+          <Check size={15} />
+          Authorized inbox: {status.email}
+        </div>
+      )}
       {!backend && (
         <div className="notice">
           You’re viewing the browser demo. Run the local companion server to

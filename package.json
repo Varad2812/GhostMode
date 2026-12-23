@@ -16,11 +16,14 @@
     "check": "npm test && npm run build"
   },
   "dependencies": {
+    "fflate": "^0.8.3",
+    "lucide-react": "^0.468.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "lucide-react": "^0.468.0"
+    "swagger-ui-dist": "5.36.0"
   },
   "devDependencies": {
+    "@apidevtools/swagger-parser": "^13.1.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

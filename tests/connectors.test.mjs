@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createHmac, randomBytes } from "node:crypto";
 process.env.GHOST_DATA_DIR = mkdtempSync(join(tmpdir(), "ghost-connectors-"));
 process.env.TOKEN_ENCRYPTION_KEY = randomBytes(32).toString("hex");
-const { seal, unseal, claimDelivery, settleDelivery, db } =
+const { seal, unseal, claimDelivery, settleDelivery, db, setMeta } =
   await import("../server/store.mjs");
 const {
   ingestMessage,
@@ -16,6 +16,7 @@ const {
   deliver,
   extractPlainText,
   oauthStart,
+  assertDeliveryAllowed,
 } = await import("../server/connectors.mjs");
 const { createDemoState } = await import("../shared/demo.mjs");
 after(() => {
@@ -191,4 +192,32 @@ test("OAuth uses a PKCE challenge, offline access, and per-attempt state", () =>
   assert.equal(url.searchParams.get("access_type"), "offline");
   assert.notEqual(a.state, b.state);
   assert(!a.url.includes(a.verifier));
+});
+test('saved Gmail permissions authorize exact new senders despite a stale environment list and enforce removals', async()=>{
+  const env={...process.env},originalFetch=globalThis.fetch;
+  const c={source:'live',platform:'Gmail',external:{messageId:'incoming',threadId:'thread',email:' NEW@example.com ',subject:'Hello'}};
+  try{
+    process.env.LIVE_SEND_ENABLED='true';process.env.GMAIL_ALLOWED_RECIPIENTS='removed@example.com';
+    setMeta('google-tokens',seal({access_token:'test',expires_at:Date.now()+3600000}));
+    const policy={gmail:{enabled:true,recipients:[{email:'new@example.com'}]},telegram:{enabled:false,people:[]}};setMeta('automation-policy',policy);
+    assert.doesNotThrow(()=>assertDeliveryAllowed(c));
+    assert.throws(()=>assertDeliveryAllowed({...c,external:{...c.external,email:'removed@example.com'}}),/Reply permissions/);
+    assert.throws(()=>assertDeliveryAllowed({...c,external:{...c.external,email:'new@example.com.evil'}}),/Reply permissions/);
+    let posts=0;globalThis.fetch=async(url,options)=>{assert(String(url).endsWith('/messages/send'));posts++;return new Response(JSON.stringify({id:'mock-sent'}));};
+    // Transport uses the same saved permission as preflight; no real Gmail calls.
+    assert.equal(await deliver({...c,external:{...c.external,email:'new@example.com'}},'Hey! How have you been?'),'mock-sent');assert.equal(posts,1);
+    setMeta('automation-policy',{...policy,gmail:{...policy.gmail,enabled:false}});
+    await assert.rejects(()=>deliver(c,'Hi'),/Reply permissions/);assert.equal(posts,1);
+    setMeta('automation-policy',null);assert.doesNotThrow(()=>assertDeliveryAllowed({...c,external:{...c.external,email:'removed@example.com'}}));
+  }finally{globalThis.fetch=originalFetch;setMeta('automation-policy',null);setMeta('google-tokens',null);for(const key of Object.keys(process.env))if(!(key in env))delete process.env[key];Object.assign(process.env,env);}
+});
+test('revoking a recipient during OAuth token refresh prevents the message POST',async()=>{
+  const env={...process.env},originalFetch=globalThis.fetch;
+  const c={source:'live',platform:'Gmail',external:{messageId:'incoming',email:'new@example.com'}};
+  try{
+    process.env.LIVE_SEND_ENABLED='true';setMeta('automation-policy',{gmail:{enabled:true,recipients:[{email:'new@example.com'}]}});
+    setMeta('google-tokens',seal({refresh_token:'test',expires_at:0}));let calls=0;
+    globalThis.fetch=async url=>{assert.equal(String(url),'https://oauth2.googleapis.com/token');calls++;setMeta('automation-policy',{gmail:{enabled:true,recipients:[]}});return new Response(JSON.stringify({access_token:'refreshed',expires_in:3600}));};
+    await assert.rejects(()=>deliver(c,'Hi'),/Reply permissions/);assert.equal(calls,1);
+  }finally{globalThis.fetch=originalFetch;setMeta('automation-policy',null);setMeta('google-tokens',null);for(const key of Object.keys(process.env))if(!(key in env))delete process.env[key];Object.assign(process.env,env);}
 });

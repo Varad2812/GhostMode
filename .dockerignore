@@ -1,0 +1,12 @@
+.git
+.data
+.env
+.env.*
+!.env.example
+node_modules
+dist
+qa
+.sites-runtime
+*.log
+*.sqlite*
+*.zip

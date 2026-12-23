@@ -1,0 +1,12 @@
+.sentiment-learning { padding: 24px; margin-bottom: 20px; }
+.sentiment-learning h3 { font-size: 20px; font-weight: 500; margin: 12px 0; color: #405338; }
+.sentiment-learning > p { font-size: 1rem; color: #74866a; line-height: 1.7; margin-bottom: 18px; }
+.sentiment-learning summary { font-size: .875rem; color: #506c3d; cursor: pointer; }
+.learning-source-scroll { overflow-x: auto; margin-top: 16px; }
+.sentiment-learning table { width: 100%; border-collapse: collapse; text-align: left; font-size: .875rem; }
+.sentiment-learning td, .sentiment-learning th { padding: 14px 12px; border-bottom: 1px solid #e0e7d7; line-height: 1.6; }
+.sentiment-learning th { color: #6d805d; font-weight: 500; }
+.sentiment-learning td { color: #526747; }
+.sentiment-learning td button { text-align: left; color: #405d30; text-decoration: underline; text-underline-offset: 3px; }
+.sentiment-learning td small { display: block; font-size: .75rem; color: #87977b; }
+.sentiment-learning > small { display: block; margin-top: 18px; font-size: .75rem; line-height: 1.7; color: #8c9a80; }

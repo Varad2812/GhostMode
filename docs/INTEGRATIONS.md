@@ -50,7 +50,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 
 4. Restart the server. Perform Google authorization through **http://127.0.0.1:8787**, using **Connections → Gmail → Authorize Google account**. Use the same host throughout OAuth so the state cookie matches. The callback checks a 10-minute per-attempt state cookie and PKCE verifier.
 5. Sync incoming messages. The current adapter fetches up to 15 inbox messages from the last seven days, skips promotions, list mail, auto-submitted mail and sent mail, and imports plain text only. It does not crawl your full account history. Gmail HTML-only messages and attachments are skipped.
-6. Add a trusted test address to `GMAIL_ALLOWED_RECIPIENTS`, set `LIVE_SEND_ENABLED=true`, restart, then use **Review live delivery**. The recipient and threading fields come from server-ingested metadata, not an arbitrary address entered by a model.
+6. Add the exact trusted sender address in **Overview / Autopilot → Live replies**, enable Gmail and save reply permissions. The saved list controls delivery; environment-only allowlists are a fallback for installations without a saved policy. **Review live delivery** prepares a manual send confirmation. The recipient and threading fields come from server-ingested metadata, not an arbitrary address entered by a model.
 7. Keep the encryption key stable. Changing or losing it makes existing stored refresh tokens unreadable; revoke the old grant and authorize again if needed.
 
 The requested scopes are `gmail.readonly` and `gmail.send`. Test users can exercise a development app subject to Google’s current restrictions. Publishing broadly is a separate verification and policy task. OAuth testing grants may expire; reconnect when Google requires it.
@@ -66,18 +66,13 @@ LIVE_SEND_ENABLED=true
 LIVE_AUTOPILOT_ENABLED=true
 ```
 
-The process runs a cycle every 30 seconds. It polls configured Telegram and authorized Gmail, then considers live pending messages. It does **not** use Ollama-generated text for unattended sends.
+Configure **Overview / Autopilot → Live replies**. Add exact Gmail addresses, or choose Telegram everyone/selected mode. Each person can be linked to an imported contact’s voice. Saving permissions updates the private environment and runtime without a restart.
 
-All of these conditions must pass:
+**Add and save email** persists the address immediately; a second Save click is unnecessary. The main Save button also includes an email still typed in the sender field. Both paths retry temporary inbox-sync conflicts and confirm the number of saved Gmail senders. Newly added addresses apply to incoming mail after the save, so old messages are not replayed. Ordinary allowed messages do not require approval. Live conversation drawers prepare a fresh unsent draft when there is no draft or only the old generic review template; custom saved drafts and delivery history are preserved. The drawer shows the actual generation source and exact sender address. Local drafts have a separate draft status, never add a sent turn, and cannot claim delivery; only successful connector delivery can show Delivered.
 
-- Ghost mode is enabled in the workspace and quiet hours are inactive.
-- The verified contact has an explicitly assigned relationship included in the autonomy settings.
-- The readiness score meets the configured threshold, including previous outgoing evidence.
-- The message is low risk and needs no commitment or availability confirmation.
-- Its full text matches the narrow acknowledgement pattern accepted by the live worker.
-- The incoming message is less than one hour old.
-- The recipient is explicitly allowlisted in the environment.
-- No earlier outbox claim exists for that incoming platform message.
+The process checks enabled channels every 20 seconds. Automatic delivery requires the workspace master switch, an enabled channel and mode, a permitted sender, and no sensitive/commitment or unsupported personal-fact signals. Greeting-only mode accepts full-message greetings or acknowledgements; conversational mode also accepts ordinary conversation. A message must arrive after that sender was enabled and be less than ten minutes old. Existing inbox messages and imported history never trigger replies. Conversational Gmail can reply to new human continuations in a thread, with a 15-second sender cooldown. Conversational Telegram uses eight seconds. Greeting-only mode retains the five-minute Gmail cooldown, one reply per Gmail thread per day and a 15-second Telegram cooldown. Rolling 24-hour reply limits are adjustable in Live replies (1–5000); Telegram defaults to 500 and Gmail to 50. The dashboard shows usage and identifies a reached limit. Per-message outbox claims prevent duplicate attempts.
+
+The conversational automatic path uses safe expressions, topic-specific follow-ups and a constrained local writer. Private data, unsupported first-person facts, promises and invented numbers are rejected before sending. A model failure produces a short clarification. Explicit requests for decisions or missing personal facts remain for review. Reply mode and sender permissions are checked again immediately before dispatch.
 
 Every automatic reply includes a visible Ghost Mode auto-reply notice. Per-message claims are stored before delivery. A timeout or failure leaves an **uncertain** record; the app will not retry blindly. Inspect the actual platform and the outbox before repairing a failed delivery manually. The app’s Activity log reports the need for attention.
 

@@ -2,13 +2,21 @@ import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { resolve, extname } from "node:path";
 import { pathToFileURL } from "node:url";
-import { timingSafeEqual } from "node:crypto";
+import { timingSafeEqual, randomBytes } from "node:crypto";
 import {
   getState,
   saveState,
+  saveStatePreservingStyles,
   claimDelivery,
   settleDelivery,
+  getMeta,
+  setMeta,
 } from "./store.mjs";
+import {
+  checkTelegramToken,
+  parseGoogleCredentials,
+  savePrivateEnvironment,
+} from "./setup.mjs";
 import {
   connectorStatus,
   oauthStart,
@@ -28,14 +36,27 @@ import {
   isQuietTime,
 } from "../shared/engine.mjs";
 import { relationships } from "../shared/demo.mjs";
+import { labConversation,voiceProfile } from "../shared/voice.mjs";
+import { defaultPolicy, normalizePolicy, automationCandidate, automaticReply, dailyReplyUsage } from "./automation.mjs";
+import { prepareAutonomousReply } from "./autonomous.mjs";
+import { sameLiveThread } from "../shared/live-context.mjs";
+import { inferRelationship, learnLiveRelationships, trainRelationshipModel } from "../shared/relationship-learning.mjs";
+import { contextIndex, learnedContextCards, historicalContext, relationshipContext } from "../shared/context-learning.mjs";
+import {cloudConfiguration,accessGuard} from './cloud-access.mjs';
+import {ANALYSIS_VERSION,learningAnalysis,dialogueState,emotionalResponseStyle} from '../shared/dialogue-learning.mjs';
+import {serveApiDocs} from './api-docs.mjs';
+const cloud=cloudConfiguration(),authorize=accessGuard(cloud);
 const port = Number(process.env.PORT || 8787),
-  host = "127.0.0.1",
-  root = resolve("dist");
+  host = cloud.host,
+  root = resolve("dist"),
+  envPath = process.env.GHOST_ENV_PATH || resolve(".env");
 const allowedOrigins = new Set([
+  ...(cloud.enabled?[cloud.origin]:[
   `http://127.0.0.1:${port}`,
   `http://localhost:${port}`,
   "http://127.0.0.1:5180",
   "http://localhost:5180",
+  ]),
 ]);
 const oauthSessions = new Map();
 let syncBusy = false,
@@ -54,7 +75,7 @@ async function body(req) {
   let raw = Buffer.alloc(0);
   for await (const chunk of req) {
     raw = Buffer.concat([raw, chunk]);
-    if (raw.length > 6_000_000) throw fail("Request is too large.", 413);
+    if (raw.length > 16_000_000) throw fail("Request is too large.", 413);
   }
   return raw;
 }
@@ -78,6 +99,7 @@ export function validateState(s) {
     !s.styles
   )
     throw fail("Invalid workspace.");
+  if(s.styleRevision!==undefined&&(!Number.isSafeInteger(s.styleRevision)||s.styleRevision<0))throw fail('Invalid preference revision.');
   if (
     s.contacts.length > 3000 ||
     s.conversations.length > 3000 ||
@@ -119,9 +141,9 @@ export function validateState(s) {
       typeof c.id !== "string" ||
       !contactIds.has(c.contactId) ||
       !Array.isArray(c.messages) ||
-      c.messages.length > 2100 ||
+      c.messages.length > 20000 ||
       !["demo", "import", "live"].includes(c.source) ||
-      !["pending", "handled", "rejected"].includes(c.status) ||
+      !["pending", "draft", "handled", "rejected"].includes(c.status) ||
       c.messages.some(
         (m) =>
           typeof m.text !== "string" ||
@@ -182,13 +204,13 @@ async function sync(platform) {
         "Live messages arrived",
         `${count} new ${platform} messages. Review relationships before autonomy.`,
       );
-    saveState(state);
+    saveStatePreservingStyles(state);
     return count;
   } finally {
     syncBusy = false;
   }
 }
-export async function sendReply(id, text) {
+export async function sendReply(id, text, options = {}) {
   if (mutationBusy || syncBusy)
     throw fail("Another operation is in progress. Try again.", 409);
   mutationBusy = true;
@@ -207,15 +229,17 @@ export async function sendReply(id, text) {
         409,
       );
     try {
-      const receipt = await deliver(c, text);
+      const receipt = await deliver(c, text, options);
       settleDelivery(key, "sent");
       c.status = "handled";
+      delete c.reviewReason;
       c.deliveredAt = new Date().toISOString();
       c.messages.push({
         id: uid(),
         direction: "outbound",
         text,
         at: c.deliveredAt,
+        authorship: "twin",
       });
       logEvent(
         state,
@@ -223,7 +247,11 @@ export async function sendReply(id, text) {
         `A reply to ${state.contacts.find((x) => x.id === c.contactId)?.name} was accepted by ${c.platform}.`,
         "decision",
       );
-      saveState(state);
+      if (options.automatic) {
+        state.events.unshift({id:uid(),type:"automation",title:"Automatic reply sent",detail:`${options.provider==="ollama"?"A local-model reply":options.provider==="safe-fallback"?"A safe follow-up":"A personalized reply"} delivered through ${c.platform}.`,platform:c.platform,recipient:c.platform==="Gmail"?c.external.email:c.external.chatId,threadId:c.external.threadId || null,provider:options.provider||"personal-pattern",at:c.deliveredAt});
+        for(const older of state.conversations)if(older.id!==c.id&&older.status==="pending"&&sameLiveThread(c,older)&&Date.parse(older.createdAt)<Date.parse(c.createdAt)){older.status="handled";older.supersededBy=c.id;}
+      }
+      saveStatePreservingStyles(state);
       return { receipt };
     } catch (e) {
       settleDelivery(key, "uncertain");
@@ -233,7 +261,7 @@ export async function sendReply(id, text) {
         "An attempted delivery could not be confirmed. Check the platform before any manual retry.",
         "decision",
       );
-      saveState(state);
+      saveStatePreservingStyles(state);
       throw e;
     }
   } finally {
@@ -247,14 +275,19 @@ export const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://127.0.0.1");
     const validHost = new Set([
+      ...(cloud.enabled?[cloud.hostname,`127.0.0.1:${port}`,`localhost:${port}`]:[
       `127.0.0.1:${port}`,
       `localhost:${port}`,
       "127.0.0.1:5180",
       "localhost:5180",
+      ]),
     ]);
     if (!validHost.has(req.headers.host)) throw fail("Unexpected host.", 403);
     if (req.headers.origin && !allowedOrigins.has(req.headers.origin))
       throw fail("Unexpected origin.", 403);
+    if(cloud.enabled&&req.method==='GET'&&url.pathname==='/api/health'){
+      json(res,200,{ok:true});return;
+    }
     if (url.pathname.startsWith("/webhooks/meta")) {
       if (req.method === "GET") {
         if (
@@ -286,8 +319,11 @@ export const server = createServer(async (req, res) => {
         return;
       }
     }
+    if(await authorize(req,res,url))return;
+    if(await serveApiDocs(req,res,url))return;
+    if(cloud.enabled&&url.pathname.startsWith('/api/setup/'))throw fail('Account credential setup is available only in the local workspace.',403);
     if (
-      ["POST", "PUT", "DELETE"].includes(req.method) &&
+      ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) &&
       !req.headers["content-type"]?.startsWith("application/json")
     )
       throw fail("Use application/json.", 415);
@@ -303,6 +339,22 @@ export const server = createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/state") {
       json(res, 200, getState());
       return;
+    }
+    if(req.method==='PATCH'&&url.pathname==='/api/styles'){
+      const input=readJson(await body(req)),changes=input?.changes;
+      if(!Number.isSafeInteger(input?.baseRevision)||input.baseRevision<0||!changes||typeof changes!=='object'||Array.isArray(changes)||!Object.keys(changes).length||Object.keys(changes).some(r=>!relationships.includes(r)))throw fail('Invalid style changes.');
+      const fields=['formality','warmth','brevity','emoji','greeting','closing','phrases'];
+      for(const patch of Object.values(changes)){
+        if(!patch||typeof patch!=='object'||Array.isArray(patch)||!Object.keys(patch).length||Object.keys(patch).some(k=>!fields.includes(k)))throw fail('Invalid style changes.');
+        for(const [key,value]of Object.entries(patch)){
+          if(['formality','warmth','brevity','emoji'].includes(key)?!Number.isFinite(value)||value<0||value>100:key==='phrases'?!Array.isArray(value)||value.length>50||value.some(v=>typeof v!=='string'||v.length>120):typeof value!=='string'||value.length>100)throw fail('Invalid style preference.');
+        }
+      }
+      const state=getState(),revision=state.styleRevision||0;
+      if(input.baseRevision!==revision){json(res,409,{error:'Preferences changed while saving; retry the current edit.',code:'style_conflict',styleRevision:revision});return;}
+      for(const [relation,patch]of Object.entries(changes))state.styles[relation]={...state.styles[relation],...patch};
+      state.styleRevision=revision+1;saveState(state);
+      json(res,200,{saved:true,styles:state.styles,styleRevision:state.styleRevision});return;
     }
     if (req.method === "PUT" && url.pathname === "/api/state") {
       if (syncBusy || mutationBusy)
@@ -325,13 +377,11 @@ export const server = createServer(async (req, res) => {
           c.contactId = old.contactId;
           c.createdAt = old.createdAt;
           c.deliveredAt = old.deliveredAt;
-          c.messages = old.deliveredAt
-            ? old.messages
-            : [
-                ...old.messages.filter((m) => m.direction === "inbound"),
-                ...c.messages.filter((m) => m.direction === "outbound"),
-              ];
+          c.messages = old.messages;
+          if(!old.deliveredAt&&!old.supersededBy&&c.status==='handled'&&c.draft)c.status='draft';
           if (old.deliveredAt) c.status = "handled";
+          if(old.reviewReason&&!old.deliveredAt&&c.status!=='rejected'){c.reviewReason=old.reviewReason;c.status='draft';}
+          if(old.supersededBy){c.status="handled";c.supersededBy=old.supersededBy;}
         }
       }
       // A stale browser snapshot must never erase newly ingested live records.
@@ -342,17 +392,123 @@ export const server = createServer(async (req, res) => {
           if (contact && !candidate.contacts.some((x) => x.id === contact.id))
             candidate.contacts.push(contact);
         }
+      for(const e of previous.events.filter(e=>e.type==="automation"||["Reply delivered","Delivery needs attention"].includes(e.title)))
+        if(!candidate.events.some(x=>x.id===e.id))candidate.events.push(e);
+      candidate.events.sort((a,b)=>b.at.localeCompare(a.at));
+      candidate.events=candidate.events.slice(0,5000);
       for (const c of candidate.contacts) {
         const old = previous.contacts.find((x) => x.id === c.id);
         if (old?.externalIdentity) c.externalIdentity = old.externalIdentity;
         else delete c.externalIdentity;
+        if(old?.relationshipOrigin==="learned"&&c.relationshipOrigin!=="manual"){
+          c.relationship=old.relationship;c.relationshipOrigin=old.relationshipOrigin;c.relationshipEstimate=old.relationshipEstimate;
+        }
       }
+      const revision=previous.styleRevision||0;
+      if((candidate.styleRevision||0)!==revision){candidate.styles=previous.styles;candidate.styleRevision=revision;}
+      else candidate.styleRevision=revision+(JSON.stringify(candidate.styles)!==JSON.stringify(previous.styles)?1:0);
       saveState(candidate);
-      json(res, 200, { saved: true });
+      json(res, 200, { saved: true,styles:candidate.styles,styleRevision:candidate.styleRevision });
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/status") {
-      json(res, 200, connectorStatus());
+      json(res, 200, {...connectorStatus(),policy:getMeta('automation-policy')||defaultPolicy()});
+      return;
+    }
+    if(req.method==="GET"&&url.pathname==="/api/learning"){
+      const state=getState(),index=contextIndex(state),model=trainRelationshipModel(state);
+      json(res,200,{learning:state.learning||null,analysis:learningAnalysis(state),personalChats:state.conversations.filter(c=>c.source==="import"&&c.evidenceRole!=="reference").length,referenceChats:state.conversations.filter(c=>c.evidenceRole==="reference").length,trainingChats:model.trainingChats,trainingWindows:model.examples,passages:index.passages.length,topicCards:learnedContextCards(state).length,replyPatterns:index.patterns.filter(p=>p.uses>=2).length,relationships:state.contacts.filter(c=>c.externalIdentity&&c.relationshipEstimate).map(c=>({name:c.name,relationship:c.relationship,...c.relationshipEstimate}))});return;
+    }
+    if(req.method==="POST"&&url.pathname==="/api/learning/rebuild"){
+      if(mutationBusy||syncBusy)throw fail("Another operation is running. Try again.",409);
+      mutationBusy=true;
+      try{
+        const state=getState(),changed=learnLiveRelationships(state),index=contextIndex(state),model=trainRelationshipModel(state);
+        const analysis=learningAnalysis(state);
+        state.learning={...state.learning,enabled:true,learnedAt:new Date().toISOString(),signature:index.signature,passageCount:index.passages.length,topicCount:learnedContextCards(state).length,trainingChats:model.trainingChats,analysisVersion:ANALYSIS_VERSION,analyzedMessages:analysis.analyzedMessages,pairedReplies:analysis.pairedReplies};
+        logEvent(state,"Conversation context learned",`${index.passages.length} historical passages · ${learnedContextCards(state).length} recurring topics · ${changed} relationship estimates updated. Private context stays with its original conversation.`,"learning");saveState(state);
+        json(res,200,{learned:true,passages:index.passages.length,topics:learnedContextCards(state).length,relationshipsUpdated:changed,analysis:{chats:analysis.chats.length,analyzedMessages:analysis.analyzedMessages,pairedReplies:analysis.pairedReplies}});
+      }finally{mutationBusy=false;}
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/automation") {
+      const policy=getMeta('automation-policy')||defaultPolicy(),state=getState();
+      json(res,200,{policy,usage:dailyReplyUsage(state,policy),enabled:state.settings.enabled,status:connectorStatus(),lastCycle:getMeta("automation-last-cycle")});
+      return;
+    }
+    if (req.method === "PUT" && url.pathname === "/api/automation") {
+      if(mutationBusy||syncBusy)throw fail("Another connector operation is running. Try again.",409);
+      mutationBusy=true;
+      try {
+        const state=getState();
+        const policy=normalizePolicy(readJson(await body(req)),getMeta("automation-policy")||defaultPolicy(),state);
+        if(policy.gmail.enabled&&!connectorStatus().gmail.authorized)throw fail("Connect Gmail first.");
+        if(policy.telegram.enabled&&!connectorStatus().telegram.verified)throw fail("Connect Telegram first.");
+        const enabled=policy.gmail.enabled||policy.telegram.enabled;
+        const values={LIVE_SEND_ENABLED:String(enabled),LIVE_AUTOPILOT_ENABLED:String(enabled),GMAIL_ALLOWED_RECIPIENTS:policy.gmail.recipients.map(r=>r.email).join(","),TELEGRAM_ALLOW_ALL:String(policy.telegram.mode==="all"&&policy.telegram.enabled),TELEGRAM_ALLOWED_CHAT_IDS:policy.telegram.people.map(r=>r.chatId).join(",")};
+        await savePrivateEnvironment(values,envPath);Object.assign(process.env,values);
+        setMeta("automation-policy",policy);state.settings.enabled=enabled;
+        logEvent(state,"Reply permissions updated",`${policy.gmail.recipients.length} Gmail senders · Telegram ${policy.telegram.mode==="all"?"everyone who messages the bot":policy.telegram.people.length+" selected chats"}. New incoming messages only.`);
+        saveStatePreservingStyles(state);json(res,200,{policy,usage:dailyReplyUsage(state,policy),enabled,status:connectorStatus()});
+      } finally {mutationBusy=false;}
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/setup/telegram") {
+      if (mutationBusy || syncBusy)
+        throw fail("Another connector operation is running. Try again.", 409);
+      mutationBusy = true;
+      try {
+        const input = readJson(await body(req));
+        const identity = await checkTelegramToken(input.token);
+        await savePrivateEnvironment(
+          { TELEGRAM_BOT_TOKEN: input.token.trim() },
+          envPath,
+        );
+        if (getMeta("telegram-identity")?.id !== identity.id)
+          setMeta("telegram-offset", 0);
+        process.env.TELEGRAM_BOT_TOKEN = input.token.trim();
+        setMeta("telegram-identity", identity);
+        json(res, 200, { ...connectorStatus().telegram, name: identity.name });
+      } finally {
+        mutationBusy = false;
+      }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/setup/gmail") {
+      if (mutationBusy || syncBusy)
+        throw fail("Another connector operation is running. Try again.", 409);
+      mutationBusy = true;
+      try {
+        const input = readJson(await body(req));
+        const callback =
+          process.env.GOOGLE_REDIRECT_URI ||
+          "http://127.0.0.1:8787/auth/google/callback";
+        const client = parseGoogleCredentials(input.credentials, callback);
+        const key =
+          process.env.TOKEN_ENCRYPTION_KEY || randomBytes(32).toString("hex");
+        if (!/^[a-f0-9]{64}$/i.test(key))
+          throw fail(
+            "The existing encryption key is invalid. Fix the local environment file before connecting.",
+          );
+        const values = {
+          GOOGLE_CLIENT_ID: client.clientId,
+          GOOGLE_CLIENT_SECRET: client.clientSecret,
+          TOKEN_ENCRYPTION_KEY: key,
+        };
+        await savePrivateEnvironment(values, envPath);
+        if (process.env.GOOGLE_CLIENT_ID !== client.clientId) {
+          setMeta("google-tokens", null);
+          setMeta("google-profile", null);
+        }
+        Object.assign(process.env, values);
+        json(res, 200, {
+          ...connectorStatus().gmail,
+          projectId: client.projectId,
+          authorizationUrl: "/auth/google",
+        });
+      } finally {
+        mutationBusy = false;
+      }
       return;
     }
     if (
@@ -366,23 +522,19 @@ export const server = createServer(async (req, res) => {
         if (
           !relationships.includes(input.relationship) ||
           typeof input.message !== "string" ||
-          input.message.length > 3000
+          input.message.length > 3000 ||
+          (input.ownerContext !== undefined && (typeof input.ownerContext!=="string" || input.ownerContext.length>600))
+          || (input.autoRelationship!==undefined&&typeof input.autoRelationship!=="boolean")
+          || (input.history!==undefined&&(!Array.isArray(input.history)||input.history.length>8||input.history.some(m=>!m||!['inbound','outbound'].includes(m.direction)||typeof m.text!=='string'||m.text.length>1500)))
         )
           throw fail("Invalid lab message.");
-        state.contacts.push({
-          id: "test-contact",
-          name: input.relationship === "Professor" ? "Dr. Rao" : "Alex",
-          relationship: input.relationship,
-        });
-        conversation = {
-          id: "test",
-          contactId: "test-contact",
-          messages: [
-            { direction: "outbound", text: "hey, got it! 🙌" },
-            { direction: "outbound", text: "Thanks for sharing." },
-            { direction: "inbound", text: input.message },
-          ],
-        };
+        if (input.contactId && !state.contacts.some(c=>c.id===input.contactId)) throw fail("Choose an existing contact.");
+        if (input.platform && !["WhatsApp","Telegram","Gmail"].includes(input.platform)) throw fail("Choose a supported channel.");
+        conversation = labConversation(state, input);
+        if(input.autoRelationship&&!input.contactId){
+          const contact=state.contacts.find(c=>c.id===conversation.contactId),estimate=inferRelationship(state,conversation);
+          contact.relationship=estimate.relationship;contact.relationshipOrigin="learned";contact.relationshipEstimate=estimate;
+        }
       } else {
         conversation = state.conversations.find(
           (c) => c.id === input.conversation?.id,
@@ -394,7 +546,9 @@ export const server = createServer(async (req, res) => {
         conversation,
         Number(input.variant) || 0,
       );
-      json(res, 200, result);
+      const decision=evaluate(state, conversation, url.pathname === "/api/lab" ? {simulate:true} : {});
+      if(result.needsInput){decision.action="approval";decision.factors.push(result.needsInputKind==='current-fact'?"A current fact or decision is missing; history cannot establish it.":"The model draft was withheld; no reply was sent.");}
+      json(res, 200, { ...result, decision,dialogue:dialogueState(state,conversation),responseStyle:emotionalResponseStyle(state,conversation,voiceProfile(state,conversation.contactId)),relationshipEstimate:state.contacts.find(c=>c.id===conversation.contactId)?.relationshipEstimate||null,contextLearning:{historyMatches:historicalContext(state,conversation).length,relationship:relationshipContext(state,conversation)} });
       return;
     }
     if (
@@ -431,7 +585,7 @@ export const server = createServer(async (req, res) => {
         if (value.expires < Date.now()) oauthSessions.delete(key);
       res.writeHead(302, {
         Location: login.url,
-        "Set-Cookie": `ghost_oauth=${login.state}; HttpOnly; SameSite=Lax; Path=/auth; Max-Age=600`,
+        "Set-Cookie": `ghost_oauth=${login.state}; HttpOnly; SameSite=Lax; Path=/auth; Max-Age=600${cloud.enabled?'; Secure':''}`,
       });
       res.end();
       return;
@@ -462,7 +616,7 @@ export const server = createServer(async (req, res) => {
       res.writeHead(302, {
         Location: "/?connected=gmail",
         "Set-Cookie":
-          "ghost_oauth=; HttpOnly; SameSite=Lax; Path=/auth; Max-Age=0",
+          `ghost_oauth=; HttpOnly; SameSite=Lax; Path=/auth; Max-Age=0${cloud.enabled?'; Secure':''}`,
       });
       res.end();
       return;
@@ -502,7 +656,7 @@ export const server = createServer(async (req, res) => {
     res.writeHead(200, {
       "Content-Type": `${mime[extname(file)] || "application/octet-stream"}; charset=utf-8`,
       "Cache-Control":
-        extname(file) === ".html" ? "no-cache" : "public,max-age=3600",
+        extname(file) === ".html" ? "no-cache" : `${cloud.enabled?'private':'public'},max-age=3600`,
     });
     res.end(req.method === "HEAD" ? undefined : content);
   } catch (error) {
@@ -518,61 +672,66 @@ export const server = createServer(async (req, res) => {
     json(res, error.status || 400, { error: safe });
   }
 });
+let automationBusy = false;
+export async function runAutomationCycle() {
+  if (automationBusy || syncBusy || mutationBusy || process.env.LIVE_AUTOPILOT_ENABLED !== "true" || process.env.LIVE_SEND_ENABLED !== "true") return;
+  automationBusy = true;
+  let delivered=0, failures=0;
+  try {
+    const policy=getMeta("automation-policy") || defaultPolicy();
+    if (!getState().settings.enabled) return;
+    for (const platform of ["telegram","gmail"]) {
+      if(!policy[platform].enabled)continue;
+      try { await sync(platform); } catch { failures++; }
+    }
+    const learningState=getState(),index=contextIndex(learningState);
+    if(learningState.learning?.signature!==index.signature||learningState.learning?.analysisVersion!==ANALYSIS_VERSION){
+      learnLiveRelationships(learningState);
+      const analysis=learningAnalysis(learningState);
+      learningState.learning={...learningState.learning,enabled:true,learnedAt:new Date().toISOString(),signature:index.signature,passageCount:index.passages.length,topicCount:learnedContextCards(learningState).length,trainingChats:trainRelationshipModel(learningState).trainingChats,analysisVersion:ANALYSIS_VERSION,analyzedMessages:analysis.analyzedMessages,pairedReplies:analysis.pairedReplies};
+      saveState(learningState);
+    }
+    const pending=getState().conversations.filter(c=>c.source==="live"&&c.status==="pending").map(c=>c.id);
+    for(const id of pending) {
+      const state=getState(),c=state.conversations.find(c=>c.id===id);
+      if(!c || isQuietTime(state.settings))continue;
+      const candidate=automationCandidate(state,c,getMeta("automation-policy")||defaultPolicy());
+      if(!candidate.eligible)continue;
+      try {
+        const reply=await prepareAutonomousReply(state,c,candidate);
+        // Generation can take seconds. Recheck current permissions and the newest
+        // message before delivery, so pausing/removing a sender takes effect.
+        const current=getState(),latest=current.conversations.find(x=>x.id===id);
+        const currentCandidate=latest&&automationCandidate(current,latest,getMeta("automation-policy")||defaultPolicy());
+        if(!currentCandidate?.eligible||currentCandidate.voiceContactId!==candidate.voiceContactId)continue;
+        if(reply.needsInput||reply.requiresReview||!reply.text?.trim()){
+          latest.status='draft';latest.reviewReason=reply.needsInput||'This reply needs review before delivery.';
+          latest.draft=reply.reviewDraft||'';
+          logEvent(current,'Reply needs review',latest.reviewReason,'decision');
+          saveStatePreservingStyles(current);continue;
+        }
+        await sendReply(c.id,reply.text,{automatic:true,provider:reply.provider});delivered++;
+      } catch { failures++; }
+    }
+  } finally {
+    setMeta("automation-last-cycle",{at:new Date().toISOString(),delivered,failures});
+    automationBusy=false;
+  }
+}
 let timer;
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
   server.listen(port, host, () => {
-    console.log(`Ghost Mode local workspace: http://${host}:${port}`);
+    console.log(`Ghost Mode ${cloud.enabled?'private cloud':'local'} workspace: ${cloud.enabled?cloud.origin:`http://${host}:${port}`}`);
     console.log(
       `Live sending ${process.env.LIVE_SEND_ENABLED === "true" ? "enabled for allowlisted recipients" : "OFF"} · model ${process.env.OLLAMA_MODEL ? "Ollama" : "offline"}`,
     );
   });
-  // Explicit opt-in only. Rules are independent from language generation. Auto replies use
-  // the deterministic acknowledgement engine; generative drafts always require review.
-  if (process.env.LIVE_AUTOPILOT_ENABLED === "true")
-    timer = setInterval(async () => {
-      if (syncBusy || mutationBusy) return;
-      try {
-        if (process.env.TELEGRAM_BOT_TOKEN) await sync("telegram");
-        if (connectorStatus().gmail.authorized) await sync("gmail");
-        if (
-          getState().settings.enabled &&
-          process.env.LIVE_SEND_ENABLED === "true"
-        ) {
-          const state = getState();
-          if (isQuietTime(state.settings)) return;
-          for (const c of state.conversations.filter(
-            (c) =>
-              c.source === "live" &&
-              ["Telegram", "Gmail"].includes(c.platform) &&
-              c.status === "pending",
-          )) {
-            if (
-              evaluate(state, c).action !== "auto" ||
-              Date.now() - Date.parse(c.createdAt) > 3600000
-            )
-              continue;
-            const latest =
-              c.messages.filter((m) => m.direction === "inbound").at(-1)
-                ?.text || "";
-            if (
-              !/^(?:(?:hey|hi)[,!. ]*)?(?:thanks(?: for (?:the )?update)?|thank you|got it|noted|fyi[^?]{0,120}|(?:workshop|class|meeting) moved to [^?]{1,100})[.! 🙌]*$/i.test(
-                latest,
-              )
-            )
-              continue;
-            const text = `[Auto-reply from ${state.settings.ownerName}’s Ghost Mode]\n${generateReply(state, c)}`;
-            await sendReply(c.id, text);
-          }
-        }
-      } catch {
-        console.error(
-          "Autopilot cycle needs attention. Check connector configuration and the activity log.",
-        );
-      }
-    }, 30000);
+  // Explicit opt-in per channel. Conversations use constrained plans/local drafts;
+  // independent recipient, freshness, risk and output checks gate every delivery.
+  timer = setInterval(() => { void runAutomationCycle(); }, 20000);
   const close = () => {
     clearInterval(timer);
     server.close(() => process.exit(0));

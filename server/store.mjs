@@ -3,6 +3,7 @@ import { mkdirSync, chmodSync } from "node:fs";
 import { resolve } from "node:path";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { createDemoState } from "../shared/demo.mjs";
+import {normalizeLiveDrafts} from '../shared/draft-lifecycle.mjs';
 const dir = resolve(process.env.GHOST_DATA_DIR || ".data");
 mkdirSync(dir, { recursive: true, mode: 0o700 });
 export const db = new DatabaseSync(resolve(dir, "ghost-mode.sqlite"));
@@ -14,7 +15,7 @@ db.exec(
 );
 export function getState() {
   const row = db.prepare("SELECT body FROM workspace WHERE id=1").get();
-  if (row) return JSON.parse(row.body);
+  if (row) return normalizeLiveDrafts(JSON.parse(row.body));
   const state = createDemoState();
   saveState(state);
   return state;
@@ -24,6 +25,14 @@ export function saveState(state) {
     "INSERT INTO workspace(id,body) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
   ).run(JSON.stringify(state));
   return state;
+}
+// Connector I/O may finish after an independent preference edit.
+export function saveStatePreservingStyles(state){
+  const current=getState();
+  if((current.styleRevision||0)>(state.styleRevision||0)){
+    state.styles=current.styles;state.styleRevision=current.styleRevision;
+  }
+  return saveState(state);
 }
 export function getMeta(key) {
   const row = db.prepare("SELECT value FROM meta WHERE key=?").get(key);
